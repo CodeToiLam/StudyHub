@@ -1,0 +1,6 @@
+{
+  "name": "StudyHub — Luyện đề, Nghe & Viết Tiếng Anh",
+  "description": "Ứng dụng học tập tổng hợp: luyện đề trắc nghiệm và tự luận, nghe chép chính tả, luyện viết tiếng Anh và quản lý từ vựng.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

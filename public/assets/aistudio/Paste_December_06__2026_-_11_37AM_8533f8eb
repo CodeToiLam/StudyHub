@@ -1,0 +1,2281 @@
+// ==UserScript==
+// @name         Notepad.js.org - English Dictation Pro v6.0
+// @namespace    https://notepad.js.org/english-dictation-pro
+// @version      6.0.0
+// @description  Luyen nghe & chep chinh ta Tieng Anh tren notepad.js.org: Sua loi GM_xmlhttpRequest, so sanh chinh ta LCS (hien loi sai/thieu/thua), goi y tung tu (phim V), danh dau cau kho (phim S), tu dong luu tien do va vi tri bang dieu khien.
+// @author       ReadAloudCustom (Upgraded v6.0)
+// @icon         https://notepad.js.org/favicon.ico
+// @match        https://notepad.js.org/*
+// @inject-into  auto
+// @grant        GM_xmlhttpRequest
+// @connect      translate.googleapis.com
+// @connect      translate.google.com
+// @connect      tiktok-tts.weilnet.workers.dev
+// @connect      countik.com
+// @connect      api.openai.com
+// @connect      api.elevenlabs.io
+// @connect      *
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    if (document.getElementById('np-tts-panel')) return;
+
+    // =========================================================================
+    // 1. CAU HINH & TRANG THAI (v6.0)
+    // =========================================================================
+    const SPEED_STEPS = [0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.25, 1.5];
+
+    const CONFIG = {
+        defaultRate: 0.8,
+        defaultVoiceId: "tiktok:en_us_001",
+        defaultFontSize: 18,
+        defaultSplitMode: "clause",
+        defaultRepeatCount: 2,
+        defaultPauseSec: 3,
+        defaultBlurOnStart: false,
+        autoStarBelowPct: 85,
+        wordsPerMinuteBase: 145,
+        sentencePauseSec: 0.35,
+        googleMaxChars: 175,
+        tiktokMaxChars: 180,
+        prefetchCount: 2
+    };
+
+    function loadNum(key, fallback) {
+        const raw = localStorage.getItem(key);
+        if (raw === null || raw === '') return fallback;
+        const parsed = parseFloat(raw);
+        return Number.isNaN(parsed) ? fallback : parsed;
+    }
+
+    function loadBool(key, fallback) {
+        const raw = localStorage.getItem(key);
+        if (raw === null) return fallback;
+        return raw === 'true';
+    }
+
+    function hashContent(str) {
+        let hash = 2166136261;
+        for (let i = 0; i < str.length; i++) {
+            hash ^= str.charCodeAt(i);
+            hash = Math.imul(hash, 16777619);
+        }
+        return (hash >>> 0).toString(36);
+    }
+
+    const state = {
+        segments: [],
+        lines: [],
+        totalWords: 0,
+        totalBaseDuration: 0,
+        currentIndex: 0,
+        subChunkIndex: 0,
+        isPlaying: false,
+        isPaused: false,
+        waitingForNext: false,
+        rate: loadNum('np_en_tts_rate', CONFIG.defaultRate),
+        voiceSelection: localStorage.getItem('np_en_tts_voice') || CONFIG.defaultVoiceId,
+        fontSize: parseInt(localStorage.getItem('np_en_tts_fontsize'), 10) || CONFIG.defaultFontSize,
+        splitMode: localStorage.getItem('np_en_tts_split') || CONFIG.defaultSplitMode,
+        repeatCount: loadNum('np_en_tts_repeat', CONFIG.defaultRepeatCount),
+        pauseSec: loadNum('np_en_tts_pause', CONFIG.defaultPauseSec),
+        blurText: loadBool('np_en_tts_blur', CONFIG.defaultBlurOnStart),
+        isPeeking: false,
+        hintWordCount: 0,
+        overlayActive: true,
+        lastParsedText: '',
+        noteHash: '',
+        lastDictationSegIndex: -1,
+        starredSet: new Set(),
+        onlyStarredMode: false,
+        accuracyBySeg: new Map(),
+        playSessionId: 0,
+        activeTimers: new Set(),
+        currentSubElapsedBase: 0,
+        audioCache: new Map(),
+        openaiKey: localStorage.getItem('np_en_tts_openai_key') || '',
+        elevenKey: localStorage.getItem('np_en_tts_eleven_key') || '',
+        elevenVoiceId: localStorage.getItem('np_en_tts_eleven_voice') || '21m00Tcm4TlvDq8ikWAM'
+    };
+
+    const audioPlayer = new Audio();
+    audioPlayer.preload = 'auto';
+
+    function clearAllSessionTimers() {
+        state.activeTimers.forEach(function (id) {
+            clearInterval(id);
+            clearTimeout(id);
+        });
+        state.activeTimers.clear();
+    }
+
+    function cancelAllPlayback() {
+        state.playSessionId++;
+        clearAllSessionTimers();
+        audioPlayer.pause();
+        try { audioPlayer.currentTime = 0; } catch (e) {}
+        if ('speechSynthesis' in window) {
+            window.speechSynthesis.cancel();
+        }
+    }
+
+    function saveNoteProgress() {
+        if (!state.noteHash) return;
+        try {
+            const payload = {
+                currentIndex: state.currentIndex,
+                starred: Array.from(state.starredSet)
+            };
+            localStorage.setItem('np_en_tts_prog_' + state.noteHash, JSON.stringify(payload));
+        } catch (e) {}
+    }
+
+    function loadNoteProgress(noteHash, maxSegments) {
+        try {
+            const raw = localStorage.getItem('np_en_tts_prog_' + noteHash);
+            if (!raw) return;
+            const parsed = JSON.parse(raw);
+            if (typeof parsed.currentIndex === 'number' && parsed.currentIndex >= 0 && parsed.currentIndex < maxSegments) {
+                state.currentIndex = parsed.currentIndex;
+            }
+            if (Array.isArray(parsed.starred)) {
+                state.starredSet = new Set(
+                    parsed.starred.filter(function (n) { return typeof n === 'number' && n >= 0 && n < maxSegments; })
+                );
+            }
+        } catch (e) {}
+    }
+
+    // =========================================================================
+    // 2. CSS GIAO DIEN v6.0
+    // =========================================================================
+    function injectStyles() {
+        if (document.getElementById('np-tts-styles')) return;
+        const style = document.createElement('style');
+        style.id = 'np-tts-styles';
+        style.textContent = [
+            ':root { --np-tts-font-size: ' + state.fontSize + 'px; }',
+            '#np-tts-toast { position: fixed; top: 20px; left: 50%; transform: translateX(-50%) translateY(-10px); z-index: 100001; background: rgba(15, 23, 42, 0.96); color: #f8fafc; border: 1px solid rgba(96, 165, 250, 0.45); border-radius: 10px; padding: 9px 18px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 13.5px !important; font-weight: 600; box-shadow: 0 10px 30px rgba(0,0,0,0.4); opacity: 0; pointer-events: none; transition: opacity 0.16s ease, transform 0.16s ease; white-space: nowrap; max-width: calc(100vw - 32px); overflow: hidden; text-overflow: ellipsis; }',
+            '#np-tts-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }',
+            '#np-tts-fab { position: fixed; bottom: 24px; right: 24px; z-index: 99998; background: #1d4ed8; color: #fff; border: 1px solid rgba(255,255,255,0.2); border-radius: 10px; padding: 10px 16px; font-size: 13.5px; font-weight: 600; box-shadow: 0 8px 24px rgba(15,23,42,0.35); cursor: pointer; display: none; align-items: center; gap: 8px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }',
+            '#np-tts-panel { position: fixed; bottom: 20px; right: 20px; width: 492px; max-width: calc(100vw - 24px); max-height: calc(100vh - 28px); background: rgba(15, 23, 42, 0.97); backdrop-filter: blur(12px); color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.22); border-radius: 12px; box-shadow: 0 14px 40px rgba(0,0,0,0.48); z-index: 99999; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 13px !important; line-height: 1.4 !important; user-select: none; overflow-y: auto; overflow-x: hidden; }',
+            '#np-tts-panel.minimized { display: none; }',
+            '.np-tts-header { display: flex; align-items: center; justify-content: space-between; padding: 9px 12px; background: rgba(255,255,255,0.04); border-bottom: 1px solid rgba(148,163,184,0.14); cursor: move; gap: 6px; }',
+            '.np-tts-title { font-weight: 700; font-size: 13px !important; display: flex; align-items: center; gap: 8px; color: #f8fafc; white-space: nowrap; }',
+            '.np-tts-header-actions { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; }',
+            '.np-tts-icon-btn { background: rgba(255,255,255,0.07); border: 1px solid rgba(148,163,184,0.16); color: #cbd5e1; border-radius: 6px; padding: 4px 7px; font-size: 11.5px !important; font-weight: 600; cursor: pointer; white-space: nowrap; }',
+            '.np-tts-icon-btn:hover { background: rgba(255,255,255,0.16); color: #fff; }',
+            '.np-tts-icon-btn.active { background: #1d4ed8; color: #fff; border-color: #3b82f6; }',
+            '.np-tts-icon-btn.starred { background: #b45309; color: #fff; border-color: #f59e0b; }',
+            '.np-tts-body { padding: 11px 13px; display: flex; flex-direction: column; gap: 8px; }',
+            '.np-tts-blur-bar { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 6px; }',
+            '.np-tts-blur-main-btn { background: #1e293b; border: 1px solid rgba(148,163,184,0.22); color: #f1f5f9; border-radius: 8px; padding: 6px 8px; font-size: 11.5px !important; font-weight: 700; cursor: pointer; white-space: nowrap; transition: background 0.15s; }',
+            '.np-tts-blur-main-btn:hover { background: #334155; }',
+            '.np-tts-blur-main-btn.active { background: #6d28d9; border-color: #a78bfa; color: #fff; }',
+            '.np-tts-peek-btn { background: #1e293b; border: 1px solid rgba(96,165,250,0.3); color: #93c5fd; border-radius: 8px; padding: 6px 8px; font-size: 11.5px !important; font-weight: 600; cursor: pointer; white-space: nowrap; }',
+            '.np-tts-peek-btn:hover { background: #1e3a5f; color: #fff; }',
+            '.np-tts-peek-btn.peeking { background: #15803d; border-color: #4ade80; color: #fff; }',
+            '.np-tts-hint-btn { background: #1e293b; border: 1px solid rgba(251,191,36,0.35); color: #fcd34d; border-radius: 8px; padding: 6px 8px; font-size: 11.5px !important; font-weight: 600; cursor: pointer; white-space: nowrap; }',
+            '.np-tts-hint-btn:hover { background: #422006; color: #fef3c7; }',
+            '.np-tts-status-bar { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px !important; color: #fde68a; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.28); border-radius: 6px; padding: 5px 9px; min-height: 26px; box-sizing: border-box; gap: 8px; }',
+            '.np-tts-status-bar.idle { color: #94a3b8; background: rgba(255,255,255,0.03); border-color: rgba(148,163,184,0.12); }',
+            '.np-tts-current-wrap { position: relative; }',
+            '.np-tts-current-box { background: rgba(2, 6, 23, 0.65); border: 1px solid rgba(148,163,184,0.2); border-radius: 8px; padding: 8px 10px; font-size: 14px !important; line-height: 1.5 !important; font-weight: 400 !important; color: #f8fafc; height: 64px !important; min-height: 64px !important; max-height: 64px !important; box-sizing: border-box !important; overflow-y: auto; white-space: pre-wrap; word-break: break-word; transition: filter 0.14s ease; user-select: text; }',
+            '.np-tts-current-box.blurred { filter: blur(10px) !important; user-select: none !important; opacity: 0.72; }',
+            '.np-tts-current-box.blurred.peeking { filter: none !important; opacity: 1 !important; border-color: #4ade80; }',
+            '.np-tts-blur-hint { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; font-size: 12px !important; font-weight: 600; color: #e2e8f0; background: rgba(15,23,42,0.42); border-radius: 8px; pointer-events: none; padding: 0 10px; text-align: center; }',
+            '.np-tts-current-wrap.is-blurred:not(.is-peeking):not(.has-hint) .np-tts-blur-hint { display: flex; }',
+            '.np-tts-hint-preview { display: none; background: rgba(251,191,36,0.1); border: 1px solid rgba(251,191,36,0.3); border-radius: 6px; padding: 6px 9px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px !important; color: #fde68a; line-height: 1.5; word-break: break-word; }',
+            '.np-tts-hint-preview.show { display: block; }',
+            '.np-tts-timeline-wrap { display: flex; flex-direction: column; gap: 3px; }',
+            '.np-tts-time-stats { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px !important; color: #94a3b8; font-variant-numeric: tabular-nums; height: 18px !important; }',
+            '.np-tts-time-stats strong { color: #f1f5f9; }',
+            '.np-tts-seek-slider { -webkit-appearance: none; width: 100%; height: 6px; border-radius: 4px; background: #334155; outline: none; cursor: pointer; margin: 2px 0; }',
+            '.np-tts-seek-slider::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; border-radius: 50%; background: #60a5fa; cursor: pointer; }',
+            '.np-tts-seek-preview { font-size: 11px !important; color: #fde68a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; height: 16px; display: none; }',
+            '.np-tts-controls { display: flex; align-items: center; justify-content: space-between; gap: 5px; }',
+            '.np-tts-ctrl-btn { flex: 1; background: #1e293b; border: 1px solid rgba(148,163,184,0.18); color: #e2e8f0; border-radius: 8px; padding: 6px 5px; font-size: 11.5px !important; font-weight: 600; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 3px; height: 34px !important; box-sizing: border-box; white-space: nowrap; }',
+            '.np-tts-ctrl-btn:hover { background: #334155; color: #fff; }',
+            '.np-tts-ctrl-btn.primary { flex: 1.5; background: #16a34a; border-color: #22c55e; color: #fff; font-size: 12px !important; }',
+            '.np-tts-ctrl-btn.primary:hover { background: #15803d; }',
+            '.np-tts-ctrl-btn.primary.playing { background: #d97706; border-color: #f59e0b; }',
+            '.np-tts-ctrl-btn.primary.waiting { background: #2563eb; border-color: #3b82f6; }',
+            '.np-tts-ctrl-btn.replay { background: #1e3a5f; border-color: rgba(96,165,250,0.4); color: #93c5fd; }',
+            '.np-tts-pill-row { display: flex; align-items: center; justify-content: space-between; gap: 3px; background: rgba(255,255,255,0.03); padding: 4px 7px; border-radius: 8px; }',
+            '.np-tts-row-label { font-size: 11.5px !important; color: #94a3b8; margin-right: 3px; white-space: nowrap; }',
+            '.np-tts-pill-btn { background: transparent; border: 1px solid transparent; color: #94a3b8; border-radius: 6px; padding: 3px 6px; font-size: 11px !important; font-weight: 600; cursor: pointer; white-space: nowrap; }',
+            '.np-tts-pill-btn:hover { color: #fff; background: rgba(255,255,255,0.08); }',
+            '.np-tts-pill-btn.active { background: #2563eb; color: #fff; border-color: #60a5fa; }',
+            '.np-tts-repeat-btn.active { background: #7c3aed; color: #fff; border-color: #a78bfa; }',
+            '.np-tts-two-col { display: grid; grid-template-columns: 1.15fr 1fr; gap: 6px; }',
+            '.np-tts-settings-row { display: grid; grid-template-columns: 1fr auto auto auto auto; gap: 5px; align-items: center; }',
+            '.np-tts-select { width: 100%; background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 4px 6px; font-size: 11.5px !important; outline: none; height: 30px !important; box-sizing: border-box; cursor: pointer; }',
+            '#np-tts-shortcuts-box { display: none; background: rgba(2, 6, 23, 0.9); border: 1px solid rgba(96,165,250,0.28); border-radius: 8px; padding: 8px 10px; font-size: 11.5px !important; color: #cbd5e1; }',
+            '#np-tts-shortcuts-box.open { display: block; }',
+            '.np-tts-sc-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; margin-top: 5px; }',
+            '.np-tts-kbd { display: inline-block; background: #1e293b; border: 1px solid #475569; border-radius: 4px; padding: 0 5px; font-family: monospace; font-size: 11px !important; color: #93c5fd; font-weight: 700; margin-right: 4px; }',
+            '#np-tts-dictation-box { display: none; flex-direction: column; gap: 6px; background: rgba(2, 6, 23, 0.85); border: 1px solid rgba(96,165,250,0.28); border-radius: 8px; padding: 9px 10px; }',
+            '#np-tts-dictation-box.open { display: flex; }',
+            '#np-tts-dict-input { width: 100%; min-height: 48px; max-height: 115px; resize: vertical; background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 6px; padding: 6px 8px; font-family: inherit; font-size: 13px !important; line-height: 1.45; box-sizing: border-box; outline: none; user-select: text; }',
+            '#np-tts-dict-input:focus { border-color: #60a5fa; }',
+            '.np-tts-dict-actions { display: flex; align-items: center; justify-content: space-between; gap: 6px; }',
+            '#np-tts-dict-result { font-size: 12.5px !important; line-height: 1.6; background: rgba(255,255,255,0.03); border-radius: 6px; padding: 7px 9px; display: none; user-select: text; word-break: break-word; }',
+            '.np-dict-ok { color: #4ade80; font-weight: 600; }',
+            '.np-dict-typo { color: #fbbf24; background: rgba(245,158,11,0.16); padding: 1px 4px; border-radius: 4px; font-weight: 600; }',
+            '.np-dict-miss { color: #f87171; background: rgba(248,113,113,0.16); padding: 1px 4px; border-radius: 4px; text-decoration: underline wavy #f87171; }',
+            '.np-dict-extra { color: #94a3b8; text-decoration: line-through; font-size: 11.5px; }',
+            '#np-tts-vip-modal { display: none; background: rgba(2, 6, 23, 0.98); border-top: 1px solid rgba(148,163,184,0.15); padding: 10px 14px; flex-direction: column; gap: 7px; font-size: 11.5px !important; }',
+            '#np-tts-vip-modal.open { display: flex; }',
+            '.np-tts-vip-field { display: flex; flex-direction: column; gap: 3px; }',
+            '.np-tts-vip-field label { color: #94a3b8; font-size: 11px !important; }',
+            '.np-tts-vip-field input { background: #0f172a; border: 1px solid #334155; color: #f8fafc; border-radius: 5px; padding: 5px 8px; font-size: 11.5px !important; outline: none; user-select: text; }',
+            '#note { font-size: var(--np-tts-font-size) !important; line-height: 1.7 !important; font-weight: 400 !important; transition: filter 0.16s ease; }',
+            '#note.np-tts-blur-active { filter: blur(11px) !important; user-select: none !important; }',
+            '#np-tts-note-overlay { position: fixed; z-index: 1040; overflow-y: auto; overflow-x: hidden; box-sizing: border-box; white-space: pre-wrap; word-wrap: break-word; display: none; cursor: pointer; font-size: var(--np-tts-font-size) !important; line-height: 1.7 !important; font-weight: 400 !important; }',
+            '#np-tts-note-overlay.active { display: block; }',
+            '.np-tts-overlay-banner { position: sticky; top: 0; z-index: 10; display: flex; justify-content: space-between; align-items: center; padding: 6px 12px; margin-bottom: 10px; background: rgba(29, 78, 216, 0.95); backdrop-filter: blur(6px); color: #fff; border-radius: 6px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 12px !important; line-height: 1.4 !important; gap: 8px; }',
+            '.np-tts-overlay-banner button { background: #fff; color: #1d4ed8; border: none; border-radius: 5px; padding: 3px 9px; font-weight: 600; font-size: 11.5px !important; cursor: pointer; white-space: nowrap; }',
+            '.np-tts-line { padding: 2px 8px; margin: 0; border-radius: 5px; font-size: var(--np-tts-font-size) !important; line-height: 1.7 !important; min-height: 1.7em; box-sizing: border-box; }',
+            '.np-tts-line.line-active { background: rgba(59,130,246,0.12); }',
+            '.np-tts-seg { border-radius: 4px; padding: 0 2px; font-size: var(--np-tts-font-size) !important; line-height: 1.7 !important; display: inline; transition: background-color 0.12s, color 0.12s, opacity 0.12s, filter 0.14s; }',
+            '.np-tts-seg:hover { background: rgba(59,130,246,0.2); }',
+            '.np-tts-seg.seg-read { opacity: 0.5; }',
+            '.np-tts-seg.seg-starred { text-decoration: underline dotted #f59e0b; text-underline-offset: 4px; }',
+            '.np-tts-seg.seg-active { background-color: #f59e0b !important; color: #0f172a !important; opacity: 1 !important; }',
+            '#np-tts-note-overlay.blur-mode .np-tts-seg { filter: blur(10px) !important; user-select: none !important; }',
+            '#np-tts-note-overlay.blur-mode.peeking .np-tts-seg.seg-active { filter: none !important; }'
+        ].join('\n');
+        (document.head || document.documentElement).appendChild(style);
+    }
+
+    let toastTimer = null;
+    function showToast(msg) {
+        let el = document.getElementById('np-tts-toast');
+        if (!el) {
+            el = document.createElement('div');
+            el.id = 'np-tts-toast';
+            document.body.appendChild(el);
+        }
+        el.textContent = msg;
+        el.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+            el.classList.remove('show');
+        }, 1600);
+    }
+
+    function updateFixedFontSize(newSize) {
+        const clamped = Math.max(12, Math.min(32, newSize));
+        state.fontSize = clamped;
+        localStorage.setItem('np_en_tts_fontsize', String(clamped));
+        document.documentElement.style.setProperty('--np-tts-font-size', clamped + 'px');
+        const labelEl = document.getElementById('np-tts-fontsize-val');
+        if (labelEl) labelEl.textContent = clamped + 'px';
+    }
+
+    function buildProgressiveHint(sentence, revealedWords) {
+        const words = sentence.trim().split(/\s+/).filter(Boolean);
+        if (!words.length) return '';
+        const clamped = Math.max(0, Math.min(revealedWords, words.length));
+        return words.map(function (word, idx) {
+            if (idx < clamped) return word;
+            const m = word.match(/^([^A-Za-z0-9]*)([A-Za-z0-9']+)([^A-Za-z0-9]*)$/);
+            if (!m) return word;
+            if (m[2].length <= 1) return m[1] + '_' + m[3];
+            return m[1] + m[2][0] + '_'.repeat(Math.min(m[2].length - 1, 6)) + m[3];
+        }).join(' ');
+    }
+
+    function updateHintUI() {
+        const hintEl = document.getElementById('np-tts-hint-preview');
+        const wrap = document.getElementById('np-tts-current-wrap');
+        const curSeg = state.segments[state.currentIndex];
+        if (!hintEl || !wrap) return;
+
+        if (state.hintWordCount > 0 && curSeg) {
+            hintEl.textContent = 'Gợi ý (' + state.hintWordCount + ' từ): ' + buildProgressiveHint(curSeg.text, state.hintWordCount);
+            hintEl.classList.add('show');
+            wrap.classList.add('has-hint');
+        } else {
+            hintEl.textContent = '';
+            hintEl.classList.remove('show');
+            wrap.classList.remove('has-hint');
+        }
+    }
+
+    function revealNextHintWord() {
+        const curSeg = state.segments[state.currentIndex];
+        if (!curSeg) return;
+        const maxWords = curSeg.text.trim().split(/\s+/).filter(Boolean).length;
+        state.hintWordCount = Math.min(maxWords, state.hintWordCount + 1);
+        updateHintUI();
+        showToast('Gợi ý từ ' + state.hintWordCount + '/' + maxWords);
+    }
+
+    function applyBlurModeUI() {
+        const noteEl = getNoteElement();
+        const currentWrap = document.getElementById('np-tts-current-wrap');
+        const currentBox = document.getElementById('np-tts-current-text');
+        const blurBtn = document.getElementById('np-tts-blur-btn');
+        const peekBtn = document.getElementById('np-tts-peek-btn');
+
+        if (noteEl) {
+            noteEl.classList.toggle('np-tts-blur-active', state.blurText);
+            if (state.blurText && document.activeElement === noteEl) {
+                noteEl.blur();
+            }
+        }
+        if (currentWrap) {
+            currentWrap.classList.toggle('is-blurred', state.blurText);
+            currentWrap.classList.toggle('is-peeking', state.isPeeking);
+        }
+        if (currentBox) {
+            currentBox.classList.toggle('blurred', state.blurText);
+            currentBox.classList.toggle('peeking', state.isPeeking);
+        }
+        if (overlayEl) {
+            overlayEl.classList.toggle('blur-mode', state.blurText);
+            overlayEl.classList.toggle('peeking', state.isPeeking);
+        }
+        if (blurBtn) {
+            blurBtn.classList.toggle('active', state.blurText);
+            blurBtn.textContent = state.blurText ? 'Đang che chữ (B)' : 'Che mờ chữ (B)';
+        }
+        if (peekBtn) {
+            peekBtn.classList.toggle('peeking', state.isPeeking);
+            peekBtn.style.opacity = state.blurText ? '1' : '0.45';
+            peekBtn.textContent = state.isPeeking ? 'Đang hé xem...' : 'Giữ hé xem (H)';
+        }
+    }
+
+    function toggleBlurMode(announce) {
+        state.blurText = !state.blurText;
+        if (!state.blurText) {
+            state.isPeeking = false;
+            state.hintWordCount = 0;
+            updateHintUI();
+        }
+        localStorage.setItem('np_en_tts_blur', String(state.blurText));
+        applyBlurModeUI();
+        if (announce) {
+            showToast(state.blurText ? 'Đã BẬT che mờ chữ (Giữ H để hé xem, V để gợi ý từ)' : 'Đã TẮT che mờ chữ');
+        }
+    }
+
+    function setPeeking(active) {
+        if (!state.blurText && active) return;
+        if (state.isPeeking === active) return;
+        state.isPeeking = active;
+        applyBlurModeUI();
+    }
+
+    function setStatusText(text, isIdle) {
+        const el = document.getElementById('np-tts-status-bar');
+        if (!el) return;
+        el.textContent = text;
+        el.classList.toggle('idle', !!isIdle);
+    }
+
+    // =========================================================================
+    // 3. PHAN TICH NOTE & TACH CUM / CAU TIENG ANH
+    // =========================================================================
+    function getNoteElement() {
+        return document.getElementById('note') || document.querySelector('textarea');
+    }
+
+    function countWords(str) {
+        const cleaned = str.trim();
+        if (!cleaned) return 0;
+        return cleaned.split(/\s+/).length;
+    }
+
+    function formatTime(seconds) {
+        if (!isFinite(seconds) || seconds < 0) seconds = 0;
+        const totalSec = Math.round(seconds);
+        const hrs = Math.floor(totalSec / 3600);
+        const mins = Math.floor((totalSec % 3600) / 60);
+        const secs = totalSec % 60;
+        if (hrs > 0) {
+            return hrs + ':' + String(mins).padStart(2, '0') + ':' + String(secs).padStart(2, '0');
+        }
+        return String(mins).padStart(2, '0') + ':' + String(secs).padStart(2, '0');
+    }
+
+    function splitEnglishSentences(lineStr) {
+        const protectedStr = lineStr
+            .replace(/\b(Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|Inc|Ltd|Co|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec|a\.m|p\.m)\./gi, function (m) {
+                return m.replace(/\./g, '\uE000');
+            })
+            .replace(/(?:\b[A-Za-z]\.){2,}/g, function (m, offset, full) {
+                const after = full.slice(offset + m.length);
+                if (/^\s+[A-Z]/.test(after)) {
+                    return m.slice(0, -1).replace(/\./g, '\uE000') + '.';
+                }
+                return m.replace(/\./g, '\uE000');
+            })
+            .replace(/(\d)\.(\d)/g, '$1\uE000$2');
+
+        const matches = protectedStr.match(/[^.?!;…]+[.?!;…]*["”’')\]]*\s*/g);
+        if (!matches) return [lineStr.trim()].filter(Boolean);
+        return matches
+            .map(function (s) { return s.replace(/\uE000/g, '.').trim(); })
+            .filter(Boolean);
+    }
+
+    function splitEnglishClauses(lineStr) {
+        const sentences = splitEnglishSentences(lineStr);
+        const result = [];
+
+        for (let i = 0; i < sentences.length; i++) {
+            const sent = sentences[i];
+            if (countWords(sent) <= 9) {
+                result.push(sent);
+                continue;
+            }
+
+            const tokens = sent.split(/([,;:]\s+|\s+[–—-]\s+)/);
+            const rawPieces = [];
+            let buf = '';
+            for (let t = 0; t < tokens.length; t++) {
+                buf += tokens[t];
+                if (t % 2 === 1) {
+                    if (buf.trim()) rawPieces.push(buf);
+                    buf = '';
+                }
+            }
+            if (buf.trim()) rawPieces.push(buf);
+
+            const merged = [];
+            for (let p = 0; p < rawPieces.length; p++) {
+                const piece = rawPieces[p];
+                if (merged.length > 0 && (countWords(piece) < 4 || countWords(merged[merged.length - 1]) < 4)) {
+                    merged[merged.length - 1] = merged[merged.length - 1] + piece;
+                } else {
+                    merged.push(piece);
+                }
+            }
+
+            for (let m = 0; m < merged.length; m++) {
+                const cleaned = merged[m].trim();
+                if (cleaned) result.push(cleaned);
+            }
+        }
+        return result.length ? result : [lineStr.trim()].filter(Boolean);
+    }
+
+    function parseNoteContent(force, restoreProgress) {
+        const noteEl = getNoteElement();
+        if (!noteEl) return false;
+
+        const rawText = noteEl.value || '';
+        if (!force && rawText === state.lastParsedText && state.segments.length > 0) {
+            return true;
+        }
+
+        const newHash = hashContent(rawText);
+        const hashChanged = newHash !== state.noteHash;
+        state.lastParsedText = rawText;
+        state.noteHash = newHash;
+        state.segments = [];
+        state.lines = [];
+        state.totalWords = 0;
+        state.totalBaseDuration = 0;
+
+        const rawLines = rawText.split('\n');
+        let charCursor = 0;
+        let segIdx = 0;
+        let cumulativeBaseSec = 0;
+        const secPerWord = 60 / CONFIG.wordsPerMinuteBase;
+
+        for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
+            const lineStr = rawLines[lineIdx];
+            const lineRecord = {
+                lineIndex: lineIdx,
+                rawText: lineStr,
+                segmentIndices: []
+            };
+
+            if (lineStr.trim().length > 0) {
+                let parts;
+                if (state.splitMode === 'line') {
+                    parts = [lineStr.trim()];
+                } else if (state.splitMode === 'sentence') {
+                    parts = splitEnglishSentences(lineStr);
+                } else {
+                    parts = splitEnglishClauses(lineStr);
+                }
+
+                let localOffset = 0;
+                for (let p = 0; p < parts.length; p++) {
+                    const trimmed = parts[p].trim();
+                    if (!trimmed) continue;
+
+                    const posInLine = lineStr.indexOf(trimmed, localOffset);
+                    const startChar = charCursor + (posInLine >= 0 ? posInLine : localOffset);
+                    const endChar = startChar + trimmed.length;
+                    if (posInLine >= 0) localOffset = posInLine + trimmed.length;
+
+                    const words = countWords(trimmed);
+                    const baseDuration = Math.max(0.8, words * secPerWord + CONFIG.sentencePauseSec);
+
+                    state.segments.push({
+                        index: segIdx,
+                        lineIndex: lineIdx,
+                        text: trimmed,
+                        startChar: startChar,
+                        endChar: endChar,
+                        wordCount: words,
+                        baseDuration: baseDuration,
+                        baseStart: cumulativeBaseSec,
+                        baseEnd: cumulativeBaseSec + baseDuration
+                    });
+
+                    cumulativeBaseSec += baseDuration;
+                    state.totalWords += words;
+                    lineRecord.segmentIndices.push(segIdx);
+                    segIdx++;
+                }
+            }
+
+            state.lines.push(lineRecord);
+            charCursor += lineStr.length + 1;
+        }
+
+        state.totalBaseDuration = cumulativeBaseSec;
+
+        if (restoreProgress && hashChanged && state.segments.length > 0) {
+            state.starredSet.clear();
+            loadNoteProgress(newHash, state.segments.length);
+        }
+
+        if (state.currentIndex >= state.segments.length) {
+            state.currentIndex = Math.max(0, state.segments.length - 1);
+        }
+
+        renderOverlayContent();
+        updateStarButtonsUI();
+        updateTimelineUI();
+        return state.segments.length > 0;
+    }
+
+    function recalculateCumulativeTimings() {
+        let cum = 0;
+        for (let i = 0; i < state.segments.length; i++) {
+            const seg = state.segments[i];
+            seg.baseStart = cum;
+            seg.baseEnd = cum + seg.baseDuration;
+            cum = seg.baseEnd;
+        }
+        state.totalBaseDuration = cum;
+    }
+
+    // =========================================================================
+    // 4. LOP PHU HIGHLIGHT + RESIZE / THEME OBSERVER
+    // =========================================================================
+    let overlayEl = null;
+
+    function createNoteOverlay() {
+        if (overlayEl) return overlayEl;
+        overlayEl = document.createElement('div');
+        overlayEl.id = 'np-tts-note-overlay';
+        overlayEl.title = 'Click vao cau bat ky de nghe lai • Nhap dup de sua van ban';
+
+        overlayEl.addEventListener('dblclick', function () {
+            toggleEditMode(true);
+        });
+
+        document.body.appendChild(overlayEl);
+        window.addEventListener('resize', syncOverlayGeometry);
+        window.addEventListener('scroll', syncOverlayGeometry, true);
+
+        const noteEl = getNoteElement();
+        if (noteEl && typeof ResizeObserver !== 'undefined') {
+            const ro = new ResizeObserver(syncOverlayGeometry);
+            ro.observe(noteEl);
+        }
+        if (typeof MutationObserver !== 'undefined') {
+            const mo = new MutationObserver(syncOverlayGeometry);
+            mo.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
+            if (document.body) {
+                mo.observe(document.body, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
+            }
+        }
+        return overlayEl;
+    }
+
+    function syncOverlayGeometry() {
+        const noteEl = getNoteElement();
+        if (!noteEl || !overlayEl) return;
+
+        const rect = noteEl.getBoundingClientRect();
+        const comp = window.getComputedStyle(noteEl);
+        const bodyComp = window.getComputedStyle(document.body);
+
+        overlayEl.style.top = rect.top + 'px';
+        overlayEl.style.left = rect.left + 'px';
+        overlayEl.style.width = rect.width + 'px';
+        overlayEl.style.height = rect.height + 'px';
+
+        overlayEl.style.fontFamily = comp.fontFamily;
+        overlayEl.style.paddingTop = comp.paddingTop;
+        overlayEl.style.paddingRight = comp.paddingRight;
+        overlayEl.style.paddingBottom = comp.paddingBottom;
+        overlayEl.style.paddingLeft = comp.paddingLeft;
+
+        const bg = (comp.backgroundColor && comp.backgroundColor !== 'rgba(0, 0, 0, 0)' && comp.backgroundColor !== 'transparent')
+            ? comp.backgroundColor
+            : (bodyComp.backgroundColor || '#ffffff');
+        overlayEl.style.backgroundColor = bg;
+        overlayEl.style.color = comp.color || '#1e293b';
+    }
+
+    function renderOverlayContent() {
+        createNoteOverlay();
+        syncOverlayGeometry();
+        overlayEl.innerHTML = '';
+
+        const banner = document.createElement('div');
+        banner.className = 'np-tts-overlay-banner';
+        banner.innerHTML = '<span><b>Phím tắt v6.0:</b> [Space] Phát/Dừng · [←/→] Chuyển câu · [↑/↓] Tốc độ · [R] Đọc lại · [B] Che chữ · [H] Hé xem · [V] Gợi ý · [S] Câu khó</span><button type="button" id="np-tts-exit-overlay-btn">Sửa Note</button>';
+        banner.querySelector('#np-tts-exit-overlay-btn').addEventListener('click', function (e) {
+            e.stopPropagation();
+            if (state.blurText) toggleBlurMode(false);
+            toggleEditMode(true);
+        });
+        overlayEl.appendChild(banner);
+
+        for (let i = 0; i < state.lines.length; i++) {
+            const line = state.lines[i];
+            const lineDiv = document.createElement('div');
+            lineDiv.className = 'np-tts-line';
+            lineDiv.dataset.line = String(line.lineIndex);
+
+            if (line.segmentIndices.length === 0) {
+                lineDiv.innerHTML = '&nbsp;';
+            } else {
+                line.segmentIndices.forEach(function (sIdx, idxInLine) {
+                    const seg = state.segments[sIdx];
+                    const span = document.createElement('span');
+                    span.className = 'np-tts-seg';
+                    span.dataset.idx = String(sIdx);
+                    span.textContent = seg.text + (idxInLine < line.segmentIndices.length - 1 ? ' ' : '');
+                    span.addEventListener('click', function (e) {
+                        e.stopPropagation();
+                        jumpToSegment(sIdx, true);
+                    });
+                    lineDiv.appendChild(span);
+                });
+            }
+            overlayEl.appendChild(lineDiv);
+        }
+
+        applyBlurModeUI();
+        updateHighlightVisuals(false);
+    }
+
+    function updateHighlightVisuals(autoScroll) {
+        const noteEl = getNoteElement();
+        const curSeg = state.segments[state.currentIndex];
+
+        if (overlayEl) {
+            overlayEl.querySelectorAll('.np-tts-line').forEach(function (l) { l.classList.remove('line-active'); });
+            overlayEl.querySelectorAll('.np-tts-seg').forEach(function (s) {
+                const idx = parseInt(s.dataset.idx, 10);
+                s.classList.remove('seg-active', 'seg-read', 'seg-starred');
+                if (idx < state.currentIndex) s.classList.add('seg-read');
+                if (idx === state.currentIndex) s.classList.add('seg-active');
+                if (state.starredSet.has(idx)) s.classList.add('seg-starred');
+            });
+
+            if (curSeg) {
+                const activeLineEl = overlayEl.querySelector('.np-tts-line[data-line="' + curSeg.lineIndex + '"]');
+                if (activeLineEl) {
+                    activeLineEl.classList.add('line-active');
+                    if (autoScroll && overlayEl.classList.contains('active')) {
+                        activeLineEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    }
+                }
+            }
+        }
+
+        const currentBox = document.getElementById('np-tts-current-text');
+        const indexBadge = document.getElementById('np-tts-seg-counter');
+        if (currentBox) {
+            currentBox.textContent = curSeg
+                ? curSeg.text
+                : 'Dán văn bản Tiếng Anh vào phần Note rồi nhấn Space hoặc nút Bắt đầu.';
+            currentBox.scrollTop = 0;
+        }
+        if (indexBadge) {
+            const starSuffix = state.onlyStarredMode ? ' · Chỉ câu khó' : '';
+            indexBadge.textContent = state.segments.length > 0
+                ? ('Câu ' + (state.currentIndex + 1) + '/' + state.segments.length + starSuffix)
+                : 'Câu 0/0';
+        }
+
+        if (state.lastDictationSegIndex !== state.currentIndex) {
+            state.lastDictationSegIndex = state.currentIndex;
+            state.hintWordCount = 0;
+            updateHintUI();
+            const dictInput = document.getElementById('np-tts-dict-input');
+            const dictRes = document.getElementById('np-tts-dict-result');
+            if (dictInput) dictInput.value = '';
+            if (dictRes) {
+                dictRes.style.display = 'none';
+                dictRes.innerHTML = '';
+            }
+        }
+
+        updateStarButtonsUI();
+        saveNoteProgress();
+
+        if (noteEl && curSeg && !state.overlayActive && !state.blurText) {
+            try { noteEl.setSelectionRange(curSeg.startChar, curSeg.endChar); } catch (err) {}
+        }
+    }
+
+    function toggleEditMode(switchToEdit) {
+        const noteEl = getNoteElement();
+        createNoteOverlay();
+        const toggleBtn = document.getElementById('np-tts-toggle-overlay');
+
+        if (switchToEdit) {
+            const prevScroll = overlayEl.scrollTop;
+            state.overlayActive = false;
+            overlayEl.classList.remove('active');
+            if (toggleBtn) toggleBtn.classList.remove('active');
+            if (noteEl) {
+                noteEl.scrollTop = prevScroll;
+                if (!state.blurText) {
+                    noteEl.focus();
+                    const curSeg = state.segments[state.currentIndex];
+                    if (curSeg) {
+                        try { noteEl.setSelectionRange(curSeg.startChar, curSeg.endChar); } catch (err) {}
+                    }
+                }
+            }
+        } else {
+            const prevScroll = noteEl ? noteEl.scrollTop : 0;
+            state.overlayActive = true;
+            syncOverlayGeometry();
+            overlayEl.classList.add('active');
+            overlayEl.scrollTop = prevScroll;
+            if (toggleBtn) toggleBtn.classList.add('active');
+            if (noteEl && document.activeElement === noteEl) noteEl.blur();
+            updateHighlightVisuals(true);
+        }
+    }
+
+    // =========================================================================
+    // 5. DANH DAU CAU KHO & CHE DO ON TAP CAU KHO
+    // =========================================================================
+    function updateStarButtonsUI() {
+        const starBtn = document.getElementById('np-tts-star-btn');
+        const filterBtn = document.getElementById('np-tts-filter-star-btn');
+        const isStarred = state.starredSet.has(state.currentIndex);
+
+        if (starBtn) {
+            starBtn.classList.toggle('starred', isStarred);
+            starBtn.textContent = isStarred ? '★ Đã lưu' : '☆ Câu khó';
+        }
+        if (filterBtn) {
+            filterBtn.classList.toggle('active', state.onlyStarredMode);
+            filterBtn.textContent = '★ ' + state.starredSet.size;
+            filterBtn.title = state.onlyStarredMode
+                ? 'Đang bật chỉ đọc câu khó (Nhấn để đọc toàn bộ)'
+                : 'Chỉ ôn tập các câu đã đánh dấu khó (' + state.starredSet.size + ' câu)';
+        }
+    }
+
+    function toggleStarCurrent(announce) {
+        if (!state.segments.length) return;
+        const idx = state.currentIndex;
+        if (state.starredSet.has(idx)) {
+            state.starredSet.delete(idx);
+            if (announce) showToast('Đã bỏ đánh dấu câu ' + (idx + 1));
+        } else {
+            state.starredSet.add(idx);
+            if (announce) showToast('★ Đã lưu câu ' + (idx + 1) + ' vào danh sách câu khó');
+        }
+        if (state.starredSet.size === 0 && state.onlyStarredMode) {
+            state.onlyStarredMode = false;
+        }
+        updateHighlightVisuals(false);
+    }
+
+    function toggleOnlyStarredMode() {
+        if (!state.onlyStarredMode && state.starredSet.size === 0) {
+            showToast('Chưa có câu khó nào — nhấn S để đánh dấu câu khó trước.');
+            return;
+        }
+        state.onlyStarredMode = !state.onlyStarredMode;
+        if (state.onlyStarredMode && !state.starredSet.has(state.currentIndex)) {
+            const firstStarred = Array.from(state.starredSet).sort(function (a, b) { return a - b; })[0];
+            if (typeof firstStarred === 'number') state.currentIndex = firstStarred;
+        }
+        showToast(state.onlyStarredMode ? ('Chế độ ôn ' + state.starredSet.size + ' câu khó') : 'Đã chuyển về đọc toàn bộ bài');
+        updateHighlightVisuals(true);
+    }
+
+    function getNextPlayableIndex(fromIdx, direction) {
+        if (!state.onlyStarredMode || state.starredSet.size === 0) {
+            return fromIdx + direction;
+        }
+        const sorted = Array.from(state.starredSet).sort(function (a, b) { return a - b; });
+        if (direction > 0) {
+            for (let i = 0; i < sorted.length; i++) {
+                if (sorted[i] > fromIdx) return sorted[i];
+            }
+            return state.segments.length;
+        } else {
+            for (let i = sorted.length - 1; i >= 0; i--) {
+                if (sorted[i] < fromIdx) return sorted[i];
+            }
+            return sorted[0];
+        }
+    }
+
+    function exportStarredSentences() {
+        const list = Array.from(state.starredSet).sort(function (a, b) { return a - b; });
+        if (!list.length) {
+            showToast('Chưa có câu khó nào để sao chép.');
+            return;
+        }
+        const text = list.map(function (idx, i) {
+            const seg = state.segments[idx];
+            const acc = state.accuracyBySeg.has(idx) ? (' [' + state.accuracyBySeg.get(idx) + '%]') : '';
+            return (i + 1) + '. ' + (seg ? seg.text : '') + acc;
+        }).join('\n');
+
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function () {
+                showToast('Đã sao chép ' + list.length + ' câu khó vào Clipboard');
+            }).catch(function () {
+                showToast('Không thể truy cập Clipboard trên trang này.');
+            });
+        }
+    }
+
+    // =========================================================================
+    // 6. CAC ENGINE GIONG DOC TIENG ANH (DA KENH + FALLBACK TU DONG)
+    // =========================================================================
+    function splitTextIntoSubChunks(text, maxLen) {
+        const limit = maxLen || CONFIG.googleMaxChars;
+        if (text.length <= limit) return [text];
+
+        const clauses = text.split(/([,:;–-]\s+)/);
+        const chunks = [];
+        let current = '';
+
+        for (let i = 0; i < clauses.length; i++) {
+            const part = clauses[i];
+            if ((current + part).trim().length <= limit) {
+                current = current + part;
+            } else {
+                if (current.trim()) chunks.push(current.trim());
+                current = part;
+                if (current.trim().length > limit) {
+                    const words = current.trim().split(/\s+/);
+                    current = '';
+                    for (let w = 0; w < words.length; w++) {
+                        const word = words[w];
+                        const cand = current ? (current + ' ' + word) : word;
+                        if (cand.length <= limit) {
+                            current = cand;
+                        } else {
+                            if (current) chunks.push(current);
+                            current = word.slice(0, limit);
+                        }
+                    }
+                }
+            }
+        }
+        if (current.trim()) chunks.push(current.trim());
+        return chunks.length ? chunks : [text.slice(0, limit)];
+    }
+
+    function saveToAudioCache(cacheKey, blob) {
+        const objUrl = URL.createObjectURL(blob);
+        if (state.audioCache.size > 120) {
+            const firstKey = state.audioCache.keys().next().value;
+            URL.revokeObjectURL(state.audioCache.get(firstKey));
+            state.audioCache.delete(firstKey);
+        }
+        state.audioCache.set(cacheKey, objUrl);
+        return objUrl;
+    }
+
+    window.addEventListener('beforeunload', function () {
+        state.audioCache.forEach(function (url) {
+            try { URL.revokeObjectURL(url); } catch (e) {}
+        });
+        state.audioCache.clear();
+    });
+
+    function base64ToBlob(base64Str, mimeType) {
+        const byteChars = atob(base64Str);
+        const byteArrays = [];
+        for (let offset = 0; offset < byteChars.length; offset += 512) {
+            const slice = byteChars.slice(offset, offset + 512);
+            const byteNumbers = new Array(slice.length);
+            for (let i = 0; i < slice.length; i++) {
+                byteNumbers[i] = slice.charCodeAt(i);
+            }
+            byteArrays.push(new Uint8Array(byteNumbers));
+        }
+        return new Blob(byteArrays, { type: mimeType || 'audio/mpeg' });
+    }
+
+    function ensureGmXhr() {
+        if (typeof GM_xmlhttpRequest !== 'function') {
+            return Promise.reject(new Error('GM_xmlhttpRequest khong kha dung'));
+        }
+        return null;
+    }
+
+    function fetchTikTokTTSAudio(chunkText, voiceCode) {
+        const missing = ensureGmXhr();
+        if (missing) return missing;
+
+        const cacheKey = 'tiktok:' + voiceCode + ':' + chunkText;
+        if (state.audioCache.has(cacheKey)) {
+            return Promise.resolve(state.audioCache.get(cacheKey));
+        }
+
+        const endpoints = [
+            'https://tiktok-tts.weilnet.workers.dev/api/generation',
+            'https://countik.com/api/text/speech'
+        ];
+
+        function tryEndpoint(idx) {
+            if (idx >= endpoints.length) {
+                return Promise.reject(new Error('TikTok TTS endpoints unavailable'));
+            }
+            const url = endpoints[idx];
+            return new Promise(function (resolve, reject) {
+                GM_xmlhttpRequest({
+                    method: 'POST',
+                    url: url,
+                    headers: { 'Content-Type': 'application/json' },
+                    data: JSON.stringify({ text: chunkText, voice: voiceCode }),
+                    timeout: 8000,
+                    onload: function (res) {
+                        try {
+                            const json = JSON.parse(res.responseText);
+                            const b64 = json && (json.data || json.v_data);
+                            if (res.status === 200 && b64) {
+                                const blob = base64ToBlob(b64, 'audio/mpeg');
+                                resolve(saveToAudioCache(cacheKey, blob));
+                            } else {
+                                reject(new Error((json && json.error) || 'TikTok TTS Error'));
+                            }
+                        } catch (e) {
+                            reject(e);
+                        }
+                    },
+                    onerror: function (err) { reject(err); },
+                    ontimeout: function () { reject(new Error('TikTok TTS Timeout')); }
+                });
+            }).catch(function () {
+                return tryEndpoint(idx + 1);
+            });
+        }
+
+        return tryEndpoint(0);
+    }
+
+    function fetchGoogleTTSAudio(chunkText, langCode) {
+        const missing = ensureGmXhr();
+        if (missing) return missing;
+
+        const tl = langCode || 'en-US';
+        const cacheKey = 'google:' + tl + ':' + chunkText;
+        if (state.audioCache.has(cacheKey)) {
+            return Promise.resolve(state.audioCache.get(cacheKey));
+        }
+
+        const url = 'https://translate.googleapis.com/translate_tts?client=gtx&ie=UTF-8&tl=' + encodeURIComponent(tl) + '&q=' + encodeURIComponent(chunkText);
+
+        return new Promise(function (resolve, reject) {
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url: url,
+                responseType: 'arraybuffer',
+                anonymous: true,
+                timeout: 9000,
+                headers: { 'Referer': 'https://translate.google.com/' },
+                onload: function (res) {
+                    if (res.status >= 200 && res.status < 300 && res.response) {
+                        const blob = new Blob([res.response], { type: 'audio/mpeg' });
+                        resolve(saveToAudioCache(cacheKey, blob));
+                    } else {
+                        reject(new Error('Google TTS HTTP ' + res.status));
+                    }
+                },
+                onerror: function (err) { reject(err); },
+                ontimeout: function () { reject(new Error('Google TTS Timeout')); }
+            });
+        });
+    }
+
+    function fetchOpenAITTSAudio(chunkText, voiceName) {
+        const missing = ensureGmXhr();
+        if (missing) return missing;
+
+        const cacheKey = 'openai:' + voiceName + ':' + chunkText;
+        if (state.audioCache.has(cacheKey)) {
+            return Promise.resolve(state.audioCache.get(cacheKey));
+        }
+        if (!state.openaiKey) {
+            return Promise.reject(new Error('Chưa nhập OpenAI API Key trong mục Key'));
+        }
+
+        return new Promise(function (resolve, reject) {
+            GM_xmlhttpRequest({
+                method: 'POST',
+                url: 'https://api.openai.com/v1/audio/speech',
+                responseType: 'arraybuffer',
+                headers: {
+                    'Authorization': 'Bearer ' + state.openaiKey.trim(),
+                    'Content-Type': 'application/json'
+                },
+                data: JSON.stringify({ model: 'tts-1', input: chunkText, voice: voiceName }),
+                timeout: 15000,
+                onload: function (res) {
+                    if (res.status >= 200 && res.status < 300 && res.response) {
+                        const blob = new Blob([res.response], { type: 'audio/mpeg' });
+                        resolve(saveToAudioCache(cacheKey, blob));
+                    } else {
+                        reject(new Error('OpenAI TTS HTTP ' + res.status));
+                    }
+                },
+                onerror: function (err) { reject(err); },
+                ontimeout: function () { reject(new Error('OpenAI Timeout')); }
+            });
+        });
+    }
+
+    function fetchElevenLabsTTSAudio(chunkText) {
+        const missing = ensureGmXhr();
+        if (missing) return missing;
+
+        const voiceId = (state.elevenVoiceId || '21m00Tcm4TlvDq8ikWAM').trim();
+        const cacheKey = 'eleven:' + voiceId + ':' + chunkText;
+        if (state.audioCache.has(cacheKey)) {
+            return Promise.resolve(state.audioCache.get(cacheKey));
+        }
+        if (!state.elevenKey) {
+            return Promise.reject(new Error('Chưa nhập ElevenLabs API Key trong mục Key'));
+        }
+
+        return new Promise(function (resolve, reject) {
+            GM_xmlhttpRequest({
+                method: 'POST',
+                url: 'https://api.elevenlabs.io/v1/text-to-speech/' + encodeURIComponent(voiceId),
+                responseType: 'arraybuffer',
+                headers: {
+                    'xi-api-key': state.elevenKey.trim(),
+                    'Content-Type': 'application/json'
+                },
+                data: JSON.stringify({ text: chunkText, model_id: 'eleven_flash_v2_5' }),
+                timeout: 15000,
+                onload: function (res) {
+                    if (res.status >= 200 && res.status < 300 && res.response) {
+                        const blob = new Blob([res.response], { type: 'audio/mpeg' });
+                        resolve(saveToAudioCache(cacheKey, blob));
+                    } else {
+                        reject(new Error('ElevenLabs HTTP ' + res.status));
+                    }
+                },
+                onerror: function (err) { reject(err); },
+                ontimeout: function () { reject(new Error('ElevenLabs Timeout')); }
+            });
+        });
+    }
+
+    function getMaxChunkLengthForVoice(voiceSel) {
+        if (voiceSel.indexOf('tiktok:') === 0) return CONFIG.tiktokMaxChars;
+        if (voiceSel.indexOf('google:') === 0) return CONFIG.googleMaxChars;
+        return 300;
+    }
+
+    function getFallbackGoogleLang(voiceSel) {
+        if (voiceSel.indexOf('uk') !== -1 || voiceSel.indexOf('GB') !== -1) return 'en-GB';
+        if (voiceSel.indexOf('au') !== -1 || voiceSel.indexOf('AU') !== -1) return 'en-AU';
+        return 'en-US';
+    }
+
+    function fetchAudioBySelection(chunkText, voiceSel) {
+        if (voiceSel.indexOf('tiktok:') === 0) {
+            const code = voiceSel.replace('tiktok:', '');
+            return fetchTikTokTTSAudio(chunkText, code).catch(function () {
+                return fetchGoogleTTSAudio(chunkText, getFallbackGoogleLang(code));
+            });
+        }
+        if (voiceSel.indexOf('openai:') === 0) {
+            return fetchOpenAITTSAudio(chunkText, voiceSel.replace('openai:', ''));
+        }
+        if (voiceSel.indexOf('eleven:') === 0) {
+            return fetchElevenLabsTTSAudio(chunkText);
+        }
+        if (voiceSel.indexOf('google:') === 0) {
+            return fetchGoogleTTSAudio(chunkText, voiceSel.replace('google:', ''));
+        }
+        return fetchGoogleTTSAudio(chunkText, 'en-US');
+    }
+
+    function prefetchUpcomingSegments(fromIndex) {
+        if (state.voiceSelection.indexOf('webspeech:') === 0) return;
+        const maxLen = getMaxChunkLengthForVoice(state.voiceSelection);
+
+        for (let i = 1; i <= CONFIG.prefetchCount; i++) {
+            const targetIdx = fromIndex + i;
+            if (targetIdx < state.segments.length) {
+                const subChunks = splitTextIntoSubChunks(state.segments[targetIdx].text, maxLen);
+                subChunks.forEach(function (c) {
+                    fetchAudioBySelection(c, state.voiceSelection).catch(function () {});
+                });
+            }
+        }
+    }
+
+    function applyAudioSpeed() {
+        audioPlayer.playbackRate = state.rate;
+        if ('preservesPitch' in audioPlayer) audioPlayer.preservesPitch = true;
+        if ('mozPreservesPitch' in audioPlayer) audioPlayer.mozPreservesPitch = true;
+        if ('webkitPreservesPitch' in audioPlayer) audioPlayer.webkitPreservesPitch = true;
+    }
+
+    async function playSegmentCloudAudio(segIndex, sessionId) {
+        const seg = state.segments[segIndex];
+        if (!seg) return;
+
+        const maxLen = getMaxChunkLengthForVoice(state.voiceSelection);
+        const subChunks = splitTextIntoSubChunks(seg.text, maxLen);
+        prefetchUpcomingSegments(segIndex);
+
+        let measuredBaseTotal = 0;
+
+        for (let i = 0; i < subChunks.length; i++) {
+            if (sessionId !== state.playSessionId || !state.isPlaying) return;
+            state.subChunkIndex = i;
+
+            let audioUrl;
+            try {
+                audioUrl = await fetchAudioBySelection(subChunks[i], state.voiceSelection);
+            } catch (err) {
+                if (String(err.message).indexOf('Key') !== -1) {
+                    showToast(err.message + ' — Tự chuyển sang Google US English');
+                    state.voiceSelection = 'google:en-US';
+                    const selEl = document.getElementById('np-tts-voice-select');
+                    if (selEl) selEl.value = 'google:en-US';
+                }
+                try {
+                    audioUrl = await fetchGoogleTTSAudio(subChunks[i], getFallbackGoogleLang(state.voiceSelection));
+                } catch (e2) {
+                    showToast('Dùng giọng trình duyệt dự phòng');
+                    await playSegmentWebSpeech(segIndex, sessionId);
+                    return;
+                }
+            }
+
+            if (sessionId !== state.playSessionId || !state.isPlaying) return;
+
+            await new Promise(function (resolve) {
+                audioPlayer.src = audioUrl;
+                applyAudioSpeed();
+
+                const onLoaded = function () { applyAudioSpeed(); };
+                const onTimeUpdate = function () {
+                    if (audioPlayer.duration && isFinite(audioPlayer.duration)) {
+                        state.currentSubElapsedBase = measuredBaseTotal + audioPlayer.currentTime;
+                        updateTimelineUI();
+                    }
+                };
+
+                const cleanup = function () {
+                    audioPlayer.removeEventListener('loadedmetadata', onLoaded);
+                    audioPlayer.removeEventListener('timeupdate', onTimeUpdate);
+                    audioPlayer.removeEventListener('ended', onEnded);
+                    audioPlayer.removeEventListener('error', onError);
+                };
+
+                const onEnded = function () {
+                    if (audioPlayer.duration && isFinite(audioPlayer.duration)) {
+                        measuredBaseTotal += audioPlayer.duration;
+                    }
+                    cleanup();
+                    resolve();
+                };
+
+                const onError = function () {
+                    cleanup();
+                    resolve();
+                };
+
+                audioPlayer.addEventListener('loadedmetadata', onLoaded);
+                audioPlayer.addEventListener('timeupdate', onTimeUpdate);
+                audioPlayer.addEventListener('ended', onEnded);
+                audioPlayer.addEventListener('error', onError);
+
+                audioPlayer.play().then(function () {
+                    applyAudioSpeed();
+                }).catch(function () {
+                    cleanup();
+                    resolve();
+                });
+            });
+        }
+
+        if (measuredBaseTotal > 0.2 && sessionId === state.playSessionId) {
+            seg.baseDuration = measuredBaseTotal;
+            recalculateCumulativeTimings();
+        }
+    }
+
+    function playSegmentWebSpeech(segIndex, sessionId) {
+        return new Promise(function (resolve) {
+            const seg = state.segments[segIndex];
+            if (!seg || !('speechSynthesis' in window)) {
+                resolve();
+                return;
+            }
+
+            window.speechSynthesis.cancel();
+            const utter = new SpeechSynthesisUtterance(seg.text);
+            utter.rate = Math.min(Math.max(state.rate, 0.5), 2.0);
+
+            const targetURI = state.voiceSelection.replace('webspeech:', '');
+            const voices = window.speechSynthesis.getVoices();
+            let chosenVoice = voices.find(function (v) { return v.voiceURI === targetURI; });
+            if (!chosenVoice) {
+                chosenVoice = voices.find(function (v) { return v.lang.toLowerCase().indexOf('en-us') === 0 && v.name.indexOf('Natural') !== -1; })
+                    || voices.find(function (v) { return v.lang.toLowerCase().indexOf('en') === 0 && v.name.indexOf('Natural') !== -1; })
+                    || voices.find(function (v) { return v.lang.toLowerCase().indexOf('en-us') === 0; })
+                    || voices.find(function (v) { return v.lang.toLowerCase().indexOf('en') === 0; })
+                    || null;
+            }
+            utter.lang = chosenVoice ? chosenVoice.lang : 'en-US';
+            if (chosenVoice) utter.voice = chosenVoice;
+
+            const startTs = performance.now();
+            const timer = setInterval(function () {
+                if (sessionId !== state.playSessionId || !state.isPlaying) {
+                    clearInterval(timer);
+                    state.activeTimers.delete(timer);
+                    return;
+                }
+                if (!state.isPaused) {
+                    const elapsedRealSec = (performance.now() - startTs) / 1000;
+                    state.currentSubElapsedBase = Math.min(seg.baseDuration, elapsedRealSec * state.rate);
+                    updateTimelineUI();
+                }
+            }, 200);
+            state.activeTimers.add(timer);
+
+            const finish = function () {
+                clearInterval(timer);
+                state.activeTimers.delete(timer);
+                resolve();
+            };
+
+            utter.onend = finish;
+            utter.onerror = finish;
+
+            window.speechSynthesis.speak(utter);
+        });
+    }
+
+    // =========================================================================
+    // 7. VONG LAP DOC CHAM RAI + LAP 1-3 LAN + NGHI VIET BAI
+    // =========================================================================
+    function waitWithCountdown(seconds, sessionId, labelText) {
+        return new Promise(function (resolve) {
+            if (seconds <= 0) {
+                resolve();
+                return;
+            }
+            let remainingMs = Math.round(seconds * 1000);
+            const stepMs = 100;
+
+            const timer = setInterval(function () {
+                if (sessionId !== state.playSessionId || !state.isPlaying) {
+                    clearInterval(timer);
+                    state.activeTimers.delete(timer);
+                    resolve();
+                    return;
+                }
+                if (state.isPaused) return;
+
+                remainingMs -= stepMs;
+                const displaySec = Math.max(0, remainingMs / 1000).toFixed(1);
+                setStatusText(labelText + ': ' + displaySec + 's (Bấm → để sang câu ngay)', false);
+
+                if (remainingMs <= 0) {
+                    clearInterval(timer);
+                    state.activeTimers.delete(timer);
+                    resolve();
+                }
+            }, stepMs);
+            state.activeTimers.add(timer);
+        });
+    }
+
+    async function startReadingLoop(fromIndex) {
+        if (!parseNoteContent(false, false)) {
+            showToast('Phần Note đang trống — hãy dán văn bản Tiếng Anh trước.');
+            return;
+        }
+
+        cancelAllPlayback();
+        const sessionId = state.playSessionId;
+
+        const startIdx = typeof fromIndex === 'number' ? fromIndex : state.currentIndex;
+        state.isPlaying = true;
+        state.isPaused = false;
+        state.waitingForNext = false;
+        state.currentIndex = Math.max(0, Math.min(startIdx, state.segments.length - 1));
+
+        if (state.overlayActive) {
+            toggleEditMode(false);
+        }
+
+        updatePlayButtonUI();
+
+        while (state.currentIndex < state.segments.length && sessionId === state.playSessionId && state.isPlaying) {
+            state.currentSubElapsedBase = 0;
+            updateHighlightVisuals(true);
+            updateTimelineUI();
+
+            const infiniteRepeat = state.repeatCount === 0;
+            const targetRepeats = infiniteRepeat ? 999999 : state.repeatCount;
+
+            for (let rep = 1; rep <= targetRepeats; rep++) {
+                if (sessionId !== state.playSessionId || !state.isPlaying) return;
+
+                const repBadge = infiniteRepeat
+                    ? ('Lặp mãi (Lần #' + rep + ')')
+                    : (targetRepeats > 1 ? ('Đọc lần ' + rep + '/' + targetRepeats) : 'Đang đọc');
+                setStatusText(repBadge + ' · ' + state.rate + 'x · Câu ' + (state.currentIndex + 1) + '/' + state.segments.length, false);
+
+                if (state.voiceSelection.indexOf('webspeech:') === 0) {
+                    await playSegmentWebSpeech(state.currentIndex, sessionId);
+                } else {
+                    await playSegmentCloudAudio(state.currentIndex, sessionId);
+                }
+
+                if (sessionId !== state.playSessionId || !state.isPlaying) return;
+
+                if (rep < targetRepeats) {
+                    const betweenRepSec = infiniteRepeat
+                        ? (state.pauseSec > 0 ? state.pauseSec : 2.5)
+                        : Math.max(1.2, Math.min(2.2, state.pauseSec > 0 ? state.pauseSec * 0.6 : 1.4));
+                    await waitWithCountdown(betweenRepSec, sessionId, 'Chuẩn bị lặp lại câu này');
+                }
+            }
+
+            if (sessionId !== state.playSessionId || !state.isPlaying) return;
+
+            const nextIdx = getNextPlayableIndex(state.currentIndex, 1);
+            const isLast = nextIdx >= state.segments.length;
+
+            if (state.pauseSec === -1 && !isLast) {
+                state.waitingForNext = true;
+                state.isPaused = true;
+                setStatusText('Đã dừng chờ viết — Bấm [Space] hoặc [→] sang câu tiếp, [R] đọc lại', false);
+                updatePlayButtonUI();
+                return;
+            }
+
+            if (state.pauseSec > 0 && !isLast) {
+                await waitWithCountdown(state.pauseSec, sessionId, 'Nghỉ viết bài');
+                if (sessionId !== state.playSessionId || !state.isPlaying) return;
+            }
+
+            state.currentIndex = nextIdx;
+        }
+
+        if (sessionId === state.playSessionId && state.currentIndex >= state.segments.length) {
+            state.isPlaying = false;
+            state.isPaused = false;
+            state.waitingForNext = false;
+            state.currentIndex = state.onlyStarredMode && state.starredSet.size > 0
+                ? Array.from(state.starredSet).sort(function (a, b) { return a - b; })[0]
+                : 0;
+            state.currentSubElapsedBase = 0;
+            setStatusText('Đã hoàn thành bài đọc — nhấn Space để nghe lại từ đầu.', true);
+            updateHighlightVisuals(false);
+            updateTimelineUI();
+            updatePlayButtonUI();
+        }
+    }
+
+    function togglePlayPause(announce) {
+        const noteEl = getNoteElement();
+        if (noteEl && noteEl.value !== state.lastParsedText) {
+            parseNoteContent(true, false);
+        }
+
+        if (state.waitingForNext) {
+            state.waitingForNext = false;
+            const nextIdx = Math.min(getNextPlayableIndex(state.currentIndex, 1), Math.max(0, state.segments.length - 1));
+            if (announce) showToast('Sang câu ' + (nextIdx + 1));
+            startReadingLoop(nextIdx);
+            return;
+        }
+
+        const isWebSpeech = state.voiceSelection.indexOf('webspeech:') === 0;
+
+        if (state.isPlaying && !state.isPaused) {
+            state.isPaused = true;
+            if (!isWebSpeech) {
+                audioPlayer.pause();
+            } else if ('speechSynthesis' in window) {
+                window.speechSynthesis.pause();
+            }
+            setStatusText('Đang tạm dừng — Nhấn [Space] để tiếp tục hoặc [R] để đọc lại', true);
+            if (announce) showToast('Tạm dừng');
+            updatePlayButtonUI();
+        } else if (state.isPlaying && state.isPaused) {
+            state.isPaused = false;
+            if (!isWebSpeech) {
+                audioPlayer.play().catch(function () { startReadingLoop(state.currentIndex); });
+            } else if ('speechSynthesis' in window) {
+                window.speechSynthesis.resume();
+            }
+            if (announce) showToast('Tiếp tục đọc');
+            updatePlayButtonUI();
+        } else {
+            if (announce) showToast('Bắt đầu đọc (' + state.rate + 'x)');
+            startReadingLoop(state.currentIndex);
+        }
+    }
+
+    function stopReading() {
+        cancelAllPlayback();
+        state.isPlaying = false;
+        state.isPaused = false;
+        state.waitingForNext = false;
+        state.currentSubElapsedBase = 0;
+        setStatusText('Đã dừng · Space: Phát · ←→: Chuyển câu · ↑↓: Tốc độ · B: Che chữ · V: Gợi ý', true);
+        updatePlayButtonUI();
+        updateTimelineUI();
+    }
+
+    function jumpToSegment(targetIdx, autoPlay, announceDir) {
+        if (!parseNoteContent(false, false)) return;
+        const shouldPlay = typeof autoPlay === 'boolean' ? autoPlay : true;
+        const clamped = Math.max(0, Math.min(targetIdx, state.segments.length - 1));
+        state.currentIndex = clamped;
+        state.currentSubElapsedBase = 0;
+        state.waitingForNext = false;
+
+        if (announceDir) {
+            showToast(announceDir + ' (Câu ' + (clamped + 1) + '/' + state.segments.length + ')');
+        }
+
+        if (shouldPlay) {
+            startReadingLoop(clamped);
+        } else {
+            stopReading();
+            state.currentIndex = clamped;
+            updateHighlightVisuals(true);
+            updateTimelineUI();
+        }
+    }
+
+    function replayCurrentSegment(announce) {
+        if (!parseNoteContent(false, false)) return;
+        if (announce) showToast('Đọc lại câu ' + (state.currentIndex + 1));
+        startReadingLoop(state.currentIndex);
+    }
+
+    function seekToBaseTime(targetBaseSec) {
+        if (state.segments.length === 0) return;
+        let foundIdx = state.segments.findIndex(function (s) {
+            return targetBaseSec >= s.baseStart && targetBaseSec < s.baseEnd;
+        });
+        if (foundIdx === -1) {
+            foundIdx = targetBaseSec >= state.totalBaseDuration ? state.segments.length - 1 : 0;
+        }
+        jumpToSegment(foundIdx, true);
+    }
+
+    function readFromCursor() {
+        const noteEl = getNoteElement();
+        if (!noteEl || !parseNoteContent(true, false)) return;
+        const cursor = noteEl.selectionStart || 0;
+        const idx = state.segments.findIndex(function (s) {
+            return cursor >= s.startChar && cursor <= s.endChar;
+        });
+        jumpToSegment(idx >= 0 ? idx : 0, true);
+    }
+
+    function setPlaybackRate(newRate, announce) {
+        state.rate = newRate;
+        localStorage.setItem('np_en_tts_rate', String(newRate));
+
+        document.querySelectorAll('.np-tts-speed-btn').forEach(function (btn) {
+            btn.classList.toggle('active', parseFloat(btn.dataset.rate) === newRate);
+        });
+
+        if (state.isPlaying) {
+            if (state.voiceSelection.indexOf('webspeech:') !== 0) {
+                applyAudioSpeed();
+            } else if (!state.isPaused) {
+                startReadingLoop(state.currentIndex);
+            }
+        }
+        if (announce) {
+            showToast('Tốc độ đọc: ' + newRate + 'x');
+        }
+        updateTimelineUI();
+    }
+
+    function stepPlaybackRate(delta) {
+        let closestIdx = 0;
+        let minDiff = Infinity;
+        for (let i = 0; i < SPEED_STEPS.length; i++) {
+            const diff = Math.abs(SPEED_STEPS[i] - state.rate);
+            if (diff < minDiff) {
+                minDiff = diff;
+                closestIdx = i;
+            }
+        }
+        const nextIdx = Math.max(0, Math.min(SPEED_STEPS.length - 1, closestIdx + delta));
+        setPlaybackRate(SPEED_STEPS[nextIdx], true);
+    }
+
+    function setRepeatCount(count, announce) {
+        state.repeatCount = count;
+        localStorage.setItem('np_en_tts_repeat', String(count));
+        document.querySelectorAll('.np-tts-repeat-btn').forEach(function (btn) {
+            btn.classList.toggle('active', parseInt(btn.dataset.repeat, 10) === count);
+        });
+        if (announce) {
+            showToast(count === 0 ? 'Lặp mãi 1 câu (Bấm → để qua câu)' : ('Mỗi câu đọc ' + count + ' lần'));
+        }
+    }
+
+    // =========================================================================
+    // 8. SO SANH CHINH TA LCS (CHINH XAC TUNG TU: DUNG / SAI / THIEU / THUA)
+    // =========================================================================
+    function normalizeWord(w) {
+        return w.toLowerCase().replace(/[’‘`]/g, "'").replace(/[^a-z0-9']/g, '');
+    }
+
+    function escapeHtml(str) {
+        return str
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    }
+
+    function levenshtein(a, b) {
+        const m = a.length, n = b.length;
+        const dp = [];
+        for (let i = 0; i <= m; i++) {
+            dp[i] = [i];
+            for (let j = 1; j <= n; j++) dp[i][j] = i === 0 ? j : 0;
+        }
+        for (let i = 1; i <= m; i++) {
+            for (let j = 1; j <= n; j++) {
+                const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+                dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+            }
+        }
+        return dp[m][n];
+    }
+
+    function checkDictationInput() {
+        const curSeg = state.segments[state.currentIndex];
+        const inputEl = document.getElementById('np-tts-dict-input');
+        const resEl = document.getElementById('np-tts-dict-result');
+        if (!curSeg || !inputEl || !resEl) return;
+
+        const expItems = curSeg.text.trim().split(/\s+/).map(function (raw) {
+            return { raw: raw, norm: normalizeWord(raw) };
+        }).filter(function (x) { return x.norm.length > 0; });
+
+        const usrItems = (inputEl.value.trim() ? inputEl.value.trim().split(/\s+/) : []).map(function (raw) {
+            return { raw: raw, norm: normalizeWord(raw) };
+        }).filter(function (x) { return x.norm.length > 0; });
+
+        const m = expItems.length, n = usrItems.length;
+        const dp = Array.from({ length: m + 1 }, function () { return new Array(n + 1).fill(0); });
+        for (let i = m - 1; i >= 0; i--) {
+            for (let j = n - 1; j >= 0; j--) {
+                dp[i][j] = expItems[i].norm === usrItems[j].norm
+                    ? dp[i + 1][j + 1] + 1
+                    : Math.max(dp[i + 1][j], dp[i][j + 1]);
+            }
+        }
+
+        const ops = [];
+        let i = 0, j = 0;
+        while (i < m && j < n) {
+            if (expItems[i].norm === usrItems[j].norm) {
+                ops.push({ type: 'ok', exp: expItems[i].raw });
+                i++; j++;
+            } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+                ops.push({ type: 'miss', exp: expItems[i].raw, expNorm: expItems[i].norm });
+                i++;
+            } else {
+                ops.push({ type: 'extra', usr: usrItems[j].raw, usrNorm: usrItems[j].norm });
+                j++;
+            }
+        }
+        while (i < m) { ops.push({ type: 'miss', exp: expItems[i].raw, expNorm: expItems[i].norm }); i++; }
+        while (j < n) { ops.push({ type: 'extra', usr: usrItems[j].raw, usrNorm: usrItems[j].norm }); j++; }
+
+        const htmlParts = [];
+        let correctCount = 0;
+        let idx = 0;
+        while (idx < ops.length) {
+            if (ops[idx].type === 'ok') {
+                correctCount++;
+                htmlParts.push('<span class="np-dict-ok">' + escapeHtml(ops[idx].exp) + '</span>');
+                idx++;
+                continue;
+            }
+            const misses = [], extras = [];
+            while (idx < ops.length && ops[idx].type !== 'ok') {
+                if (ops[idx].type === 'miss') misses.push(ops[idx]);
+                else extras.push(ops[idx]);
+                idx++;
+            }
+            const pairs = Math.min(misses.length, extras.length);
+            for (let k = 0; k < pairs; k++) {
+                const dist = levenshtein(misses[k].expNorm, extras[k].usrNorm);
+                const maxLen = Math.max(misses[k].expNorm.length, extras[k].usrNorm.length, 1);
+                if (dist / maxLen <= 0.65 || (misses.length === 1 && extras.length === 1)) {
+                    htmlParts.push('<span class="np-dict-typo">' + escapeHtml(extras[k].usr) + ' → ' + escapeHtml(misses[k].exp) + '</span>');
+                } else {
+                    htmlParts.push('<span class="np-dict-miss">' + escapeHtml(misses[k].exp) + '</span>');
+                    htmlParts.push('<span class="np-dict-extra">' + escapeHtml(extras[k].usr) + '</span>');
+                }
+            }
+            for (let k = pairs; k < misses.length; k++) {
+                htmlParts.push('<span class="np-dict-miss">' + escapeHtml(misses[k].exp) + '</span>');
+            }
+            for (let k = pairs; k < extras.length; k++) {
+                htmlParts.push('<span class="np-dict-extra">' + escapeHtml(extras[k].usr) + '</span>');
+            }
+        }
+
+        const pct = m > 0 ? Math.round((correctCount / m) * 100) : 100;
+        state.accuracyBySeg.set(state.currentIndex, pct);
+
+        if (CONFIG.autoStarBelowPct > 0 && pct < CONFIG.autoStarBelowPct && !state.starredSet.has(state.currentIndex)) {
+            state.starredSet.add(state.currentIndex);
+            updateHighlightVisuals(false);
+        }
+
+        const summary = pct === 100
+            ? 'Chính xác 100%!'
+            : ('Đúng ' + correctCount + '/' + m + ' từ (' + pct + '%)' + (CONFIG.autoStarBelowPct > 0 && pct < CONFIG.autoStarBelowPct ? ' · Đã tự đánh dấu câu khó' : ''));
+
+        resEl.innerHTML = '<div style="margin-bottom:4px; font-weight:600; color:' + (pct === 100 ? '#4ade80' : '#fbbf24') + ';">' + summary + '</div><div>' + htmlParts.join(' ') + '</div>';
+        resEl.style.display = 'block';
+    }
+
+    // =========================================================================
+    // 9. CAP NHAT GIAO DIEN TIMELINE & NUT BAM
+    // =========================================================================
+    function updateTimelineUI() {
+        const curSeg = state.segments[state.currentIndex];
+        const elapsedBase = (curSeg ? curSeg.baseStart : 0) + state.currentSubElapsedBase;
+
+        const elapsedEffective = elapsedBase / state.rate;
+        const totalEffective = state.totalBaseDuration / state.rate;
+        const remainingEffective = Math.max(0, totalEffective - elapsedEffective);
+
+        const timeElapsedEl = document.getElementById('np-tts-time-elapsed');
+        const timeTotalEl = document.getElementById('np-tts-time-total');
+        const wordStatEl = document.getElementById('np-tts-word-stat');
+        const sliderEl = document.getElementById('np-tts-seek-slider');
+
+        if (timeElapsedEl) {
+            timeElapsedEl.innerHTML = 'Đã đọc: <strong>' + formatTime(elapsedEffective) + '</strong>';
+        }
+        if (timeTotalEl) {
+            timeTotalEl.innerHTML = 'Tổng: <strong>' + formatTime(totalEffective) + '</strong> (Còn <strong>-' + formatTime(remainingEffective) + '</strong>)';
+        }
+        if (wordStatEl) {
+            wordStatEl.textContent = state.totalWords + ' words · ' + state.rate + 'x';
+        }
+        if (sliderEl && !sliderEl.dataset.dragging) {
+            const ratio = state.totalBaseDuration > 0 ? Math.min(1000, Math.round((elapsedBase / state.totalBaseDuration) * 1000)) : 0;
+            sliderEl.value = String(ratio);
+        }
+    }
+
+    function updatePlayButtonUI() {
+        const playBtn = document.getElementById('np-tts-play-btn');
+        if (!playBtn) return;
+        playBtn.classList.remove('playing', 'waiting');
+
+        if (state.waitingForNext) {
+            playBtn.textContent = '▶ Câu tiếp';
+            playBtn.classList.add('waiting');
+        } else if (state.isPlaying && !state.isPaused) {
+            playBtn.textContent = '⏸ Tạm dừng';
+            playBtn.classList.add('playing');
+        } else if (state.isPlaying && state.isPaused) {
+            playBtn.textContent = '▶ Tiếp tục';
+        } else {
+            playBtn.textContent = '▶ Bắt đầu';
+        }
+    }
+
+    // =========================================================================
+    // 10. DANH SACH GIONG DOC & XAY DUNG UI
+    // =========================================================================
+    function populateVoiceSelector() {
+        const selectEl = document.getElementById('np-tts-voice-select');
+        if (!selectEl) return;
+        selectEl.innerHTML = '';
+
+        const freeGroup = document.createElement('optgroup');
+        freeGroup.label = 'Giọng Tiếng Anh Miễn Phí (Không cần API Key)';
+
+        const freeOptions = [
+            { val: 'tiktok:en_us_001', label: 'US Female 1 - Clear Narrator (TikTok AI)' },
+            { val: 'tiktok:en_us_006', label: 'US Male 1 - Calm & Steady (TikTok AI)' },
+            { val: 'tiktok:en_uk_001', label: 'UK Male 1 - British Accent (TikTok AI)' },
+            { val: 'tiktok:en_au_001', label: 'AU Female - Australian Accent (TikTok AI)' },
+            { val: 'google:en-US', label: 'Google US English (Rõ ở 0.6x-0.8x)' },
+            { val: 'google:en-GB', label: 'Google UK English (Anh-Anh)' },
+            { val: 'google:en-AU', label: 'Google AU English (Anh-Úc)' }
+        ];
+        freeOptions.forEach(function (item) {
+            const opt = document.createElement('option');
+            opt.value = item.val;
+            opt.textContent = item.label;
+            freeGroup.appendChild(opt);
+        });
+        selectEl.appendChild(freeGroup);
+
+        if ('speechSynthesis' in window) {
+            const voices = window.speechSynthesis.getVoices();
+            const enVoices = voices
+                .filter(function (v) { return v.lang.toLowerCase().indexOf('en') === 0; })
+                .sort(function (a, b) {
+                    const score = function (v) {
+                        let s = 0;
+                        if (v.name.indexOf('Natural') !== -1 || v.name.indexOf('Neural') !== -1) s += 10;
+                        if (v.name.indexOf('Google') !== -1) s += 5;
+                        if (v.lang.toLowerCase().indexOf('en-us') === 0) s += 3;
+                        if (v.lang.toLowerCase().indexOf('en-gb') === 0) s += 2;
+                        return s;
+                    };
+                    return score(b) - score(a);
+                });
+
+            if (enVoices.length > 0) {
+                const sysGroup = document.createElement('optgroup');
+                sysGroup.label = 'Giọng Trình Duyệt / Microsoft Natural';
+                enVoices.forEach(function (v) {
+                    const opt = document.createElement('option');
+                    opt.value = 'webspeech:' + v.voiceURI;
+                    opt.textContent = v.name + ' (' + v.lang + ')';
+                    sysGroup.appendChild(opt);
+                });
+                selectEl.appendChild(sysGroup);
+            }
+        }
+
+        const vipGroup = document.createElement('optgroup');
+        vipGroup.label = 'Giọng VIP (Cần API Key)';
+        [
+            { val: 'openai:nova', label: 'OpenAI TTS - Nova (Nữ Mỹ)' },
+            { val: 'openai:alloy', label: 'OpenAI TTS - Alloy (Trung Tính)' },
+            { val: 'openai:onyx', label: 'OpenAI TTS - Onyx (Nam Trầm)' },
+            { val: 'openai:shimmer', label: 'OpenAI TTS - Shimmer (Nữ Nhẹ)' },
+            { val: 'eleven:custom', label: 'ElevenLabs Flash v2.5' }
+        ].forEach(function (item) {
+            const opt = document.createElement('option');
+            opt.value = item.val;
+            opt.textContent = item.label;
+            vipGroup.appendChild(opt);
+        });
+        selectEl.appendChild(vipGroup);
+
+        const hasSaved = Array.prototype.some.call(selectEl.options, function (o) {
+            return o.value === state.voiceSelection;
+        });
+        selectEl.value = hasSaved ? state.voiceSelection : CONFIG.defaultVoiceId;
+    }
+
+    function restorePanelPosition(panel) {
+        try {
+            const raw = localStorage.getItem('np_en_tts_panel_pos');
+            if (!raw) return;
+            const pos = JSON.parse(raw);
+            if (typeof pos.left === 'number' && typeof pos.top === 'number') {
+                const maxLeft = Math.max(0, window.innerWidth - 360);
+                const maxTop = Math.max(0, window.innerHeight - 120);
+                panel.style.right = 'auto';
+                panel.style.bottom = 'auto';
+                panel.style.left = Math.max(0, Math.min(maxLeft, pos.left)) + 'px';
+                panel.style.top = Math.max(0, Math.min(maxTop, pos.top)) + 'px';
+            }
+        } catch (e) {}
+    }
+
+    function buildUI() {
+        injectStyles();
+        createNoteOverlay();
+
+        const fab = document.createElement('button');
+        fab.id = 'np-tts-fab';
+        fab.textContent = 'Luyện Nghe - Viết v6.0';
+        document.body.appendChild(fab);
+
+        const panel = document.createElement('div');
+        panel.id = 'np-tts-panel';
+        panel.innerHTML = [
+            '<div class="np-tts-header" id="np-tts-drag-handle">',
+            '  <div class="np-tts-title">',
+            '    <span>English Dictation v6.0</span>',
+            '    <span id="np-tts-seg-counter" style="font-size:11px; color:#94a3b8; font-weight:500;">Câu 0/0</span>',
+            '  </div>',
+            '  <div class="np-tts-header-actions">',
+            '    <button class="np-tts-icon-btn" id="np-tts-font-dec" title="Giảm cỡ chữ">A-</button>',
+            '    <span id="np-tts-fontsize-val" style="font-size:11px; color:#94a3b8; min-width:26px; text-align:center;">' + state.fontSize + 'px</span>',
+            '    <button class="np-tts-icon-btn" id="np-tts-font-inc" title="Tăng cỡ chữ">A+</button>',
+            '    <button class="np-tts-icon-btn" id="np-tts-dict-toggle" title="Mở ô tập gõ kiểm tra chính tả">Tập gõ</button>',
+            '    <button class="np-tts-icon-btn" id="np-tts-sc-toggle" title="Xem phím tắt">Phím tắt</button>',
+            '    <button class="np-tts-icon-btn" id="np-tts-vip-btn" title="API Key">Key</button>',
+            '    <button class="np-tts-icon-btn" id="np-tts-minimize-btn" title="Thu gọn">—</button>',
+            '  </div>',
+            '</div>',
+            '<div class="np-tts-body">',
+            '  <div class="np-tts-blur-bar">',
+            '    <button class="np-tts-blur-main-btn" id="np-tts-blur-btn">Che mờ chữ (B)</button>',
+            '    <button class="np-tts-peek-btn" id="np-tts-peek-btn">Giữ hé xem (H)</button>',
+            '    <button class="np-tts-hint-btn" id="np-tts-hint-btn">Gợi ý từ (V)</button>',
+            '  </div>',
+            '  <div id="np-tts-shortcuts-box">',
+            '    <div style="font-weight:700; color:#93c5fd;">Phím tắt 1 chạm (Khi đang gõ, giữ thêm Alt):</div>',
+            '    <div class="np-tts-sc-grid">',
+            '      <div><span class="np-tts-kbd">Space</span> Phát / Tạm dừng</div>',
+            '      <div><span class="np-tts-kbd">R</span> Đọc lại câu này</div>',
+            '      <div><span class="np-tts-kbd">←</span>/<span class="np-tts-kbd">→</span> Lùi / Sang câu</div>',
+            '      <div><span class="np-tts-kbd">↑</span>/<span class="np-tts-kbd">↓</span> Tăng / Giảm tốc độ</div>',
+            '      <div><span class="np-tts-kbd">B</span> Bật / Tắt che mờ</div>',
+            '      <div><span class="np-tts-kbd">H</span> Giữ để hé xem</div>',
+            '      <div><span class="np-tts-kbd">V</span> Gợi ý từng từ</div>',
+            '      <div><span class="np-tts-kbd">S</span> Đánh dấu câu khó</div>',
+            '      <div><span class="np-tts-kbd">1</span><span class="np-tts-kbd">2</span><span class="np-tts-kbd">3</span> Lặp 1–3 lần</div>',
+            '      <div><span class="np-tts-kbd">0</span> Lặp mãi 1 câu</div>',
+            '    </div>',
+            '  </div>',
+            '  <div class="np-tts-status-bar idle" id="np-tts-status-bar">Space: Phát · ←→: Chuyển câu · ↑↓: Tốc độ · R: Đọc lại · B: Che chữ · V: Gợi ý</div>',
+            '  <div class="np-tts-current-wrap" id="np-tts-current-wrap">',
+            '    <div class="np-tts-current-box" id="np-tts-current-text">Dán đoạn văn Tiếng Anh vào Note rồi bấm Bắt đầu hoặc phím Space.</div>',
+            '    <div class="np-tts-blur-hint">Đang che chữ — Giữ phím H để hé xem hoặc bấm V để gợi ý từng từ</div>',
+            '  </div>',
+            '  <div class="np-tts-hint-preview" id="np-tts-hint-preview"></div>',
+            '  <div id="np-tts-dictation-box">',
+            '    <textarea id="np-tts-dict-input" placeholder="Gõ lại câu bạn nghe được... (Enter: Kiểm tra · Alt+R: Nghe lại · Alt+V: Gợi ý từ)"></textarea>',
+            '    <div class="np-tts-dict-actions">',
+            '      <span style="font-size:11px; color:#94a3b8;">Alt+R nghe lại · Alt+→ câu sau</span>',
+            '      <div style="display:flex; gap:5px;">',
+            '        <button class="np-tts-icon-btn" id="np-tts-dict-clear">Xóa</button>',
+            '        <button class="np-tts-icon-btn active" id="np-tts-dict-check">Kiểm tra (Enter)</button>',
+            '      </div>',
+            '    </div>',
+            '    <div id="np-tts-dict-result"></div>',
+            '  </div>',
+            '  <div class="np-tts-timeline-wrap">',
+            '    <div class="np-tts-time-stats">',
+            '      <span id="np-tts-time-elapsed">Đã đọc: <strong>00:00</strong></span>',
+            '      <span id="np-tts-word-stat">0 words · ' + state.rate + 'x</span>',
+            '      <span id="np-tts-time-total">Tổng: <strong>00:00</strong></span>',
+            '    </div>',
+            '    <input type="range" min="0" max="1000" value="0" class="np-tts-seek-slider" id="np-tts-seek-slider" />',
+            '    <div class="np-tts-seek-preview" id="np-tts-seek-preview"></div>',
+            '  </div>',
+            '  <div class="np-tts-controls">',
+            '    <button class="np-tts-ctrl-btn" id="np-tts-prev-seg">⏮ Trước</button>',
+            '    <button class="np-tts-ctrl-btn replay" id="np-tts-replay-btn">🔁 Đọc lại</button>',
+            '    <button class="np-tts-ctrl-btn primary" id="np-tts-play-btn">▶ Bắt đầu</button>',
+            '    <button class="np-tts-ctrl-btn" id="np-tts-next-seg">Sau ⏭</button>',
+            '    <button class="np-tts-ctrl-btn" id="np-tts-stop-btn" title="Dừng hẳn">⏹</button>',
+            '  </div>',
+            '  <div class="np-tts-pill-row">',
+            '    <span class="np-tts-row-label">Tốc độ (↑↓):</span>',
+            '    <button class="np-tts-pill-btn np-tts-speed-btn" data-rate="0.5">0.5x</button>',
+            '    <button class="np-tts-pill-btn np-tts-speed-btn" data-rate="0.6">0.6x</button>',
+            '    <button class="np-tts-pill-btn np-tts-speed-btn" data-rate="0.7">0.7x</button>',
+            '    <button class="np-tts-pill-btn np-tts-speed-btn" data-rate="0.8">0.8x</button>',
+            '    <button class="np-tts-pill-btn np-tts-speed-btn" data-rate="0.9">0.9x</button>',
+            '    <button class="np-tts-pill-btn np-tts-speed-btn" data-rate="1">1x</button>',
+            '    <button class="np-tts-pill-btn np-tts-speed-btn" data-rate="1.25">1.25x</button>',
+            '    <button class="np-tts-pill-btn np-tts-speed-btn" data-rate="1.5">1.5x</button>',
+            '  </div>',
+            '  <div class="np-tts-pill-row">',
+            '    <span class="np-tts-row-label">Lặp câu (1-3):</span>',
+            '    <button class="np-tts-pill-btn np-tts-repeat-btn" data-repeat="1">1 lần</button>',
+            '    <button class="np-tts-pill-btn np-tts-repeat-btn" data-repeat="2">2 lần</button>',
+            '    <button class="np-tts-pill-btn np-tts-repeat-btn" data-repeat="3">3 lần</button>',
+            '    <button class="np-tts-pill-btn np-tts-repeat-btn" data-repeat="0">Lặp mãi</button>',
+            '    <button class="np-tts-icon-btn" id="np-tts-star-btn" title="Đánh dấu câu khó (S)">☆ Câu khó</button>',
+            '  </div>',
+            '  <div class="np-tts-two-col">',
+            '    <select class="np-tts-select" id="np-tts-pause-select">',
+            '      <option value="0">Nghỉ viết: 0s (Liên tục)</option>',
+            '      <option value="2">Nghỉ viết: 2 giây</option>',
+            '      <option value="3">Nghỉ viết: 3 giây</option>',
+            '      <option value="5">Nghỉ viết: 5 giây</option>',
+            '      <option value="8">Nghỉ viết: 8 giây</option>',
+            '      <option value="-1">Tự dừng chờ viết xong</option>',
+            '    </select>',
+            '    <select class="np-tts-select" id="np-tts-split-select">',
+            '      <option value="clause">Tách cụm ngắn</option>',
+            '      <option value="sentence">Tách theo câu</option>',
+            '      <option value="line">Tách theo dòng</option>',
+            '    </select>',
+            '  </div>',
+            '  <div class="np-tts-settings-row">',
+            '    <select class="np-tts-select" id="np-tts-voice-select" title="Chọn Giọng Đọc"></select>',
+            '    <button class="np-tts-icon-btn" id="np-tts-filter-star-btn" style="height:30px;">★ 0</button>',
+            '    <button class="np-tts-icon-btn" id="np-tts-export-star-btn" style="height:30px;" title="Sao chép danh sách câu khó">Copy ★</button>',
+            '    <button class="np-tts-icon-btn active" id="np-tts-toggle-overlay" style="height:30px;" title="Bật/Tắt Highlight trên Note">HL</button>',
+            '    <button class="np-tts-icon-btn" id="np-tts-cursor-btn" style="height:30px;" title="Đọc từ con trỏ chuột">Con trỏ</button>',
+            '  </div>',
+            '</div>',
+            '<div id="np-tts-vip-modal">',
+            '  <div style="font-weight:600; color:#93c5fd;">Cài đặt API Key Giọng VIP (Tùy chọn)</div>',
+            '  <div class="np-tts-vip-field">',
+            '    <label for="np-tts-input-openai">OpenAI API Key (sk-...):</label>',
+            '    <input type="password" id="np-tts-input-openai" placeholder="Nhập OpenAI API Key..." />',
+            '  </div>',
+            '  <div class="np-tts-vip-field">',
+            '    <label for="np-tts-input-eleven">ElevenLabs API Key & Voice ID:</label>',
+            '    <div style="display:flex; gap:5px;">',
+            '      <input type="password" id="np-tts-input-eleven" style="flex:1.4" placeholder="ElevenLabs Key..." />',
+            '      <input type="text" id="np-tts-input-eleven-voice" style="flex:1" placeholder="Voice ID..." />',
+            '    </div>',
+            '  </div>',
+            '  <button class="np-tts-ctrl-btn primary" id="np-tts-save-vip" style="height:28px !important; margin-top:2px;">Lưu API Key</button>',
+            '</div>'
+        ].join('\n');
+        document.body.appendChild(panel);
+        restorePanelPosition(panel);
+
+        // Set sensitive API key values via DOM properties (prevent HTML attribute injection)
+        document.getElementById('np-tts-input-openai').value = state.openaiKey;
+        document.getElementById('np-tts-input-eleven').value = state.elevenKey;
+        document.getElementById('np-tts-input-eleven-voice').value = state.elevenVoiceId;
+
+        panel.addEventListener('click', function (e) {
+            const btn = e.target.closest('button');
+            if (btn) btn.blur();
+        });
+
+        setPlaybackRate(state.rate, false);
+        setRepeatCount(state.repeatCount, false);
+        applyBlurModeUI();
+
+        const splitSelect = document.getElementById('np-tts-split-select');
+        const pauseSelect = document.getElementById('np-tts-pause-select');
+        splitSelect.value = state.splitMode;
+        pauseSelect.value = String(state.pauseSec);
+
+        populateVoiceSelector();
+        if ('speechSynthesis' in window) {
+            window.speechSynthesis.onvoiceschanged = populateVoiceSelector;
+        }
+
+        document.getElementById('np-tts-font-dec').addEventListener('click', function () { updateFixedFontSize(state.fontSize - 1); });
+        document.getElementById('np-tts-font-inc').addEventListener('click', function () { updateFixedFontSize(state.fontSize + 1); });
+        document.getElementById('np-tts-blur-btn').addEventListener('click', function () { toggleBlurMode(true); });
+        document.getElementById('np-tts-hint-btn').addEventListener('click', revealNextHintWord);
+        document.getElementById('np-tts-star-btn').addEventListener('click', function () { toggleStarCurrent(true); });
+        document.getElementById('np-tts-filter-star-btn').addEventListener('click', toggleOnlyStarredMode);
+        document.getElementById('np-tts-export-star-btn').addEventListener('click', exportStarredSentences);
+
+        const peekBtn = document.getElementById('np-tts-peek-btn');
+        peekBtn.addEventListener('mousedown', function () { setPeeking(true); });
+        peekBtn.addEventListener('mouseup', function () { setPeeking(false); });
+        peekBtn.addEventListener('mouseleave', function () { setPeeking(false); });
+        peekBtn.addEventListener('touchstart', function (e) { e.preventDefault(); setPeeking(true); });
+        peekBtn.addEventListener('touchend', function () { setPeeking(false); });
+
+        const scBox = document.getElementById('np-tts-shortcuts-box');
+        const scToggleBtn = document.getElementById('np-tts-sc-toggle');
+        scToggleBtn.addEventListener('click', function () {
+            const isOpen = scBox.classList.toggle('open');
+            scToggleBtn.classList.toggle('active', isOpen);
+        });
+
+        const dictBox = document.getElementById('np-tts-dictation-box');
+        const dictToggleBtn = document.getElementById('np-tts-dict-toggle');
+        const dictInput = document.getElementById('np-tts-dict-input');
+        dictToggleBtn.addEventListener('click', function () {
+            const isOpen = dictBox.classList.toggle('open');
+            dictToggleBtn.classList.toggle('active', isOpen);
+            if (isOpen) dictInput.focus();
+        });
+
+        document.getElementById('np-tts-dict-check').addEventListener('click', checkDictationInput);
+        document.getElementById('np-tts-dict-clear').addEventListener('click', function () {
+            dictInput.value = '';
+            const resEl = document.getElementById('np-tts-dict-result');
+            if (resEl) resEl.style.display = 'none';
+            dictInput.focus();
+        });
+        dictInput.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                checkDictationInput();
+            }
+        });
+
+        const vipModal = document.getElementById('np-tts-vip-modal');
+        document.getElementById('np-tts-vip-btn').addEventListener('click', function () { vipModal.classList.toggle('open'); });
+        document.getElementById('np-tts-save-vip').addEventListener('click', function () {
+            state.openaiKey = document.getElementById('np-tts-input-openai').value.trim();
+            state.elevenKey = document.getElementById('np-tts-input-eleven').value.trim();
+            state.elevenVoiceId = document.getElementById('np-tts-input-eleven-voice').value.trim() || '21m00Tcm4TlvDq8ikWAM';
+            localStorage.setItem('np_en_tts_openai_key', state.openaiKey);
+            localStorage.setItem('np_en_tts_eleven_key', state.elevenKey);
+            localStorage.setItem('np_en_tts_eleven_voice', state.elevenVoiceId);
+            vipModal.classList.remove('open');
+            showToast('Đã lưu API Key');
+        });
+
+        document.getElementById('np-tts-play-btn').addEventListener('click', function () { togglePlayPause(false); });
+        document.getElementById('np-tts-replay-btn').addEventListener('click', function () { replayCurrentSegment(true); });
+        document.getElementById('np-tts-stop-btn').addEventListener('click', stopReading);
+        document.getElementById('np-tts-prev-seg').addEventListener('click', function () {
+            jumpToSegment(getNextPlayableIndex(state.currentIndex, -1), true, 'Câu trước');
+        });
+        document.getElementById('np-tts-next-seg').addEventListener('click', function () {
+            const next = getNextPlayableIndex(state.currentIndex, 1);
+            jumpToSegment(Math.min(next, state.segments.length - 1), true, 'Câu sau');
+        });
+        document.getElementById('np-tts-cursor-btn').addEventListener('click', readFromCursor);
+
+        document.getElementById('np-tts-toggle-overlay').addEventListener('click', function () {
+            if (overlayEl && overlayEl.classList.contains('active')) {
+                toggleEditMode(true);
+            } else {
+                parseNoteContent(false, false);
+                toggleEditMode(false);
+            }
+        });
+
+        document.getElementById('np-tts-minimize-btn').addEventListener('click', function () {
+            panel.classList.add('minimized');
+            fab.style.display = 'flex';
+        });
+        fab.addEventListener('click', function () {
+            fab.style.display = 'none';
+            panel.classList.remove('minimized');
+        });
+
+        panel.querySelectorAll('.np-tts-speed-btn').forEach(function (btn) {
+            btn.addEventListener('click', function () { setPlaybackRate(parseFloat(btn.dataset.rate), true); });
+        });
+        panel.querySelectorAll('.np-tts-repeat-btn').forEach(function (btn) {
+            btn.addEventListener('click', function () { setRepeatCount(parseInt(btn.dataset.repeat, 10), true); });
+        });
+
+        pauseSelect.addEventListener('change', function (e) {
+            state.pauseSec = parseFloat(e.target.value);
+            localStorage.setItem('np_en_tts_pause', String(state.pauseSec));
+            e.target.blur();
+        });
+
+        document.getElementById('np-tts-voice-select').addEventListener('change', function (e) {
+            state.voiceSelection = e.target.value;
+            localStorage.setItem('np_en_tts_voice', state.voiceSelection);
+            e.target.blur();
+            if (state.isPlaying) {
+                startReadingLoop(state.currentIndex);
+            }
+        });
+
+        splitSelect.addEventListener('change', function (e) {
+            state.splitMode = e.target.value;
+            localStorage.setItem('np_en_tts_split', state.splitMode);
+            e.target.blur();
+            parseNoteContent(true, false);
+            if (state.isPlaying) {
+                startReadingLoop(0);
+            }
+        });
+
+        const seekSlider = document.getElementById('np-tts-seek-slider');
+        const seekPreview = document.getElementById('np-tts-seek-preview');
+
+        seekSlider.addEventListener('input', function () {
+            seekSlider.dataset.dragging = 'true';
+            parseNoteContent(false, false);
+            const ratio = parseInt(seekSlider.value, 10) / 1000;
+            const targetBaseSec = ratio * state.totalBaseDuration;
+            const targetEffectiveSec = targetBaseSec / state.rate;
+
+            const previewSeg = state.segments.find(function (s) {
+                return targetBaseSec >= s.baseStart && targetBaseSec < s.baseEnd;
+            }) || state.segments[state.segments.length - 1];
+
+            if (previewSeg) {
+                seekPreview.style.display = 'block';
+                const txt = state.blurText ? '[Đang bật che mờ chữ]' : ('"' + previewSeg.text + '"');
+                seekPreview.textContent = 'Tua tới ' + formatTime(targetEffectiveSec) + ' (Câu #' + (previewSeg.index + 1) + '): ' + txt;
+            }
+        });
+
+        seekSlider.addEventListener('change', function () {
+            delete seekSlider.dataset.dragging;
+            seekPreview.style.display = 'none';
+            const ratio = parseInt(seekSlider.value, 10) / 1000;
+            const targetBaseSec = ratio * state.totalBaseDuration;
+            seekSlider.blur();
+            seekToBaseTime(targetBaseSec);
+        });
+
+        makePanelDraggable(panel, document.getElementById('np-tts-drag-handle'));
+
+        const noteEl = getNoteElement();
+        if (noteEl) {
+            let debounceTimer = null;
+            noteEl.addEventListener('input', function () {
+                clearTimeout(debounceTimer);
+                debounceTimer = setTimeout(function () {
+                    if (!state.isPlaying) {
+                        parseNoteContent(true, false);
+                    }
+                }, 400);
+            });
+        }
+
+        // =====================================================================
+        // 11. PHIM TAT THONG MINH (1 CHAM + HO TRO ALT KHI DANG GO)
+        // =====================================================================
+        function isUserTypingText(target) {
+            if (!target) return false;
+            const tag = target.tagName;
+            if (target.id === 'np-tts-dict-input' || tag === 'INPUT') {
+                return target.type !== 'range' && target.type !== 'button' && target.type !== 'checkbox';
+            }
+            if (tag === 'TEXTAREA' && !state.overlayActive && !state.blurText) {
+                return true;
+            }
+            return target.isContentEditable;
+        }
+
+        window.addEventListener('keydown', function (e) {
+            if (e.ctrlKey || e.metaKey) return;
+
+            if (e.code === 'Escape') {
+                setPeeking(false);
+                scBox.classList.remove('open');
+                scToggleBtn.classList.remove('active');
+                vipModal.classList.remove('open');
+                return;
+            }
+
+            const typing = isUserTypingText(e.target);
+            if (typing && !e.altKey) return;
+
+            if (e.code === 'Space' || (e.altKey && e.code === 'KeyP')) {
+                e.preventDefault();
+                togglePlayPause(true);
+            } else if (e.code === 'ArrowLeft') {
+                e.preventDefault();
+                jumpToSegment(getNextPlayableIndex(state.currentIndex, -1), true, 'Câu trước');
+            } else if (e.code === 'ArrowRight') {
+                e.preventDefault();
+                const next = getNextPlayableIndex(state.currentIndex, 1);
+                jumpToSegment(Math.min(next, state.segments.length - 1), true, 'Câu sau');
+            } else if (e.code === 'ArrowUp') {
+                e.preventDefault();
+                stepPlaybackRate(1);
+            } else if (e.code === 'ArrowDown') {
+                e.preventDefault();
+                stepPlaybackRate(-1);
+            } else if (e.code === 'KeyR') {
+                e.preventDefault();
+                replayCurrentSegment(true);
+            } else if (e.code === 'KeyB') {
+                e.preventDefault();
+                toggleBlurMode(true);
+            } else if (e.code === 'KeyH') {
+                e.preventDefault();
+                setPeeking(true);
+            } else if (e.code === 'KeyV') {
+                e.preventDefault();
+                revealNextHintWord();
+            } else if (e.code === 'KeyS') {
+                e.preventDefault();
+                toggleStarCurrent(true);
+            } else if (!typing && (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '0')) {
+                e.preventDefault();
+                setRepeatCount(parseInt(e.key, 10), true);
+            }
+        }, true);
+
+        window.addEventListener('keyup', function (e) {
+            if (e.code === 'KeyH' || e.key === 'h' || e.key === 'H') {
+                setPeeking(false);
+            }
+        }, true);
+
+        window.addEventListener('blur', function () {
+            setPeeking(false);
+        });
+
+        setTimeout(function () { parseNoteContent(true, true); }, 300);
+    }
+
+    function makePanelDraggable(panel, handle) {
+        let isDown = false, startX = 0, startY = 0, startLeft = 0, startTop = 0;
+        handle.addEventListener('mousedown', function (e) {
+            if (e.target.closest('button')) return;
+            isDown = true;
+            const rect = panel.getBoundingClientRect();
+            panel.style.right = 'auto';
+            panel.style.bottom = 'auto';
+            panel.style.left = rect.left + 'px';
+            panel.style.top = rect.top + 'px';
+            startX = e.clientX;
+            startY = e.clientY;
+            startLeft = rect.left;
+            startTop = rect.top;
+        });
+        window.addEventListener('mousemove', function (e) {
+            if (!isDown) return;
+            const dx = e.clientX - startX;
+            const dy = e.clientY - startY;
+            const left = Math.max(0, Math.min(window.innerWidth - panel.offsetWidth, startLeft + dx));
+            const top = Math.max(0, Math.min(window.innerHeight - panel.offsetHeight, startTop + dy));
+            panel.style.left = left + 'px';
+            panel.style.top = top + 'px';
+        });
+        window.addEventListener('mouseup', function () {
+            if (!isDown) return;
+            isDown = false;
+            try {
+                localStorage.setItem('np_en_tts_panel_pos', JSON.stringify({
+                    left: parseInt(panel.style.left, 10) || 0,
+                    top: parseInt(panel.style.top, 10) || 0
+                }));
+            } catch (e) {}
+        });
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', buildUI);
+    } else {
+        buildUI();
+    }
+})();

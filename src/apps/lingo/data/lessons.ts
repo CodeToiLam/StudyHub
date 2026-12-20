@@ -1,0 +1,311 @@
+import type { LessonItem, VocabItem, VoiceChoice, WritingPrompt } from '../types';
+
+export const BUILTIN_VOICES: VoiceChoice[] = [
+  {
+    id: 'gemini:Kore:US',
+    label: 'Studio Nữ Mỹ · Kore (Tự nhiên, rõ chữ)',
+    engine: 'gemini',
+    accent: 'US',
+    voiceParam: 'Kore',
+    style: 'Clear, articulate American English teacher speaking naturally for dictation practice',
+  },
+  {
+    id: 'gemini:Puck:US',
+    label: 'Studio Nam Mỹ · Puck (Ấm, mạch lạc)',
+    engine: 'gemini',
+    accent: 'US',
+    voiceParam: 'Puck',
+    style: 'Calm, crisp American male narrator reading clearly with natural phrasing',
+  },
+  {
+    id: 'gemini:Zephyr:UK',
+    label: 'Studio Nữ Anh · Zephyr (Giọng Anh-Anh)',
+    engine: 'gemini',
+    accent: 'UK',
+    voiceParam: 'Zephyr',
+    style: 'Clear, refined British English narrator with crisp pronunciation',
+  },
+  {
+    id: 'gemini:Charon:UK',
+    label: 'Studio Nam Anh · Charon (Trầm, chuẩn BBC)',
+    engine: 'gemini',
+    accent: 'UK',
+    voiceParam: 'Charon',
+    style: 'Composed, clear British male broadcaster reading at a steady pace',
+  },
+  {
+    id: 'gemini:Fenrir:AU',
+    label: 'Studio Nam Úc · Fenrir (Giọng Anh-Úc)',
+    engine: 'gemini',
+    accent: 'AU',
+    voiceParam: 'Fenrir',
+    style: 'Friendly, articulate Australian English narrator speaking clearly',
+  },
+  {
+    id: 'google:en-US',
+    label: 'Google US English (Nhanh, không giới hạn)',
+    engine: 'google',
+    accent: 'US',
+    voiceParam: 'en-US',
+  },
+  {
+    id: 'google:en-GB',
+    label: 'Google UK English (Anh-Anh nhanh)',
+    engine: 'google',
+    accent: 'UK',
+    voiceParam: 'en-GB',
+  },
+  {
+    id: 'google:en-AU',
+    label: 'Google AU English (Anh-Úc nhanh)',
+    engine: 'google',
+    accent: 'AU',
+    voiceParam: 'en-AU',
+  },
+];
+
+export const CURATED_LESSONS: LessonItem[] = [
+  {
+    id: 'lesson-morning-habits',
+    title: 'Small Habits That Shape Deep Focus',
+    topic: 'Năng suất & Đời sống',
+    level: 'B1',
+    accentHint: 'US',
+    description: 'Đoạn nghe ngắn mạch lạc về thói quen buổi sáng và cách duy trì sự tập trung không bị gián đoạn.',
+    content: [
+      'Most people believe that extraordinary focus requires huge bursts of willpower, yet daily routines matter far more.',
+      'When you start your morning by checking messages in bed, your attention fractures before your workday even begins.',
+      'Instead, try protecting the first forty-five minutes for one meaningful task with your phone placed in another room.',
+      'Over a few weeks, this simple boundary trains your brain to enter deep concentration without feeling rushed or exhausted.',
+    ].join('\n\n'),
+  },
+  {
+    id: 'lesson-coffee-shop-dialog',
+    title: 'Ordering Coffee & Catching Up',
+    topic: 'Giao tiếp hằng ngày',
+    level: 'A2',
+    accentHint: 'US',
+    description: 'Hội thoại đời thường ngắn gọn, dễ nghe với các cụm nối âm quen thuộc khi đi quán cà phê.',
+    content: [
+      'Good morning! Could I get a medium iced latte with oat milk, and maybe a warm blueberry muffin on the side?',
+      'Sure thing. Would you like that for here or to go? We just pulled a fresh batch of muffins out of the oven.',
+      'For here, please. I am waiting for a friend who should be arriving in about ten minutes.',
+      'No problem at all. Feel free to grab a seat near the window, and I will bring your order right over.',
+    ].join('\n\n'),
+  },
+  {
+    id: 'lesson-remote-collaboration',
+    title: 'Clear Writing in Distributed Teams',
+    topic: 'Công việc & Công nghệ',
+    level: 'B2',
+    accentHint: 'UK',
+    description: 'Luyện nghe tiếng Anh công sở về cách viết tài liệu rõ ràng và giảm họp thừa trong nhóm làm việc từ xa.',
+    content: [
+      'In modern distributed teams, clear writing has quietly become one of the most valuable career skills.',
+      'Whenever a project update is vague or disorganized, teammates waste hours asking follow-up questions across different time zones.',
+      'Effective writers lead with the main decision, summarize key trade-offs briefly, and specify exact next steps with clear owners.',
+      'Although taking five extra minutes to edit a message feels slow at first, it prevents costly misunderstandings later in the week.',
+    ].join('\n\n'),
+  },
+  {
+    id: 'lesson-ielts-urban-trees',
+    title: 'Why Urban Canopies Cool Modern Cities',
+    topic: 'IELTS Listening',
+    level: 'B2',
+    accentHint: 'UK',
+    description: 'Phong cách bài giảng IELTS Listening Section 4 với từ vựng học thuật về khí hậu đô thị và quy hoạch xanh.',
+    content: [
+      'During severe summer heatwaves, dense city neighborhoods can become up to five degrees warmer than surrounding rural areas.',
+      'This phenomenon, known as the urban heat island effect, occurs because dark asphalt and concrete absorb solar radiation throughout the day.',
+      'Researchers in Melbourne discovered that expanding street tree canopies lowers pavement temperatures dramatically while reducing household electricity demand.',
+      'Consequently, urban planners now treat mature trees not merely as decoration, but as essential public infrastructure.',
+    ].join('\n\n'),
+  },
+  {
+    id: 'lesson-airport-checkin',
+    title: 'Navigating a Flight Delay Calmly',
+    topic: 'Du lịch',
+    level: 'A2',
+    accentHint: 'AU',
+    description: 'Tình huống thực tế ở sân bay khi chuyến bay bị hoãn, câu ngắn gọn, tốc độ vừa phải.',
+    content: [
+      'Excuse me, I just noticed that our flight to Sydney has been delayed by two hours. Will we still make our connecting flight?',
+      'Let me check your booking reference right away. It looks like your connection is quite tight, so I can rebook you on the evening departure at no extra cost.',
+      'Thank you so much. Could I also confirm whether my checked luggage will automatically transfer to the new flight?',
+      'Yes, the baggage tag updates automatically, and I am printing a meal voucher for you while you wait at Gate Twelve.',
+    ].join('\n\n'),
+  },
+  {
+    id: 'lesson-sleep-memory',
+    title: 'How Sleep Consolidates New Vocabulary',
+    topic: 'Khoa học & Học tập',
+    level: 'C1',
+    accentHint: 'US',
+    description: 'Bài nghe trình độ cao về khoa học thần kinh: vì sao giấc ngủ sâu giúp ghi nhớ từ vựng và kỹ năng nghe bền vững.',
+    content: [
+      'Neuroscientists have repeatedly demonstrated that memory consolidation does not stop when you close your notebook; rather, it accelerates during deep sleep.',
+      'While you rest, the hippocampus replays newly encountered words and gradually transfers fragile short-term traces into stable long-term networks.',
+      'Learners who review twenty unfamiliar phrases shortly before sleeping consistently outperform peers who cram the same material over a single afternoon.',
+      'Therefore, spacing your listening practice across several nights yields stronger retention than forcing marathon study sessions.',
+    ].join('\n\n'),
+  },
+  {
+    id: 'lesson-podcast-feedback',
+    title: 'Giving Constructive Feedback Without Friction',
+    topic: 'Kỹ năng mềm',
+    level: 'B1',
+    accentHint: 'US',
+    description: 'Đoạn podcast tự nhiên về cách góp ý khéo léo, tập trung vào hành vi cụ thể thay vì đánh giá cá nhân.',
+    content: [
+      'Giving honest feedback is uncomfortable for almost everyone, especially when you genuinely respect the person sitting across from you.',
+      'One helpful approach is to describe a specific situation first, explain its impact calmly, and then invite their perspective before offering advice.',
+      'When people feel heard rather than ambushed, they become far more curious about improving their work instead of defending their ego.',
+      'Great communication is rarely about sounding clever; it is about making the next conversation easier and more honest.',
+    ].join('\n\n'),
+  },
+  {
+    id: 'lesson-story-bookshop',
+    title: 'The Rainy Evening at Cedar Street Books',
+    topic: 'Truyện ngắn',
+    level: 'B1',
+    accentHint: 'UK',
+    description: 'Đoạn truyện ngắn giàu hình ảnh, câu văn uyển chuyển giúp luyện nghe ngữ điệu và cảm thụ ngôn từ.',
+    content: [
+      'Rain tapped steadily against the tall brass-framed windows of Cedar Street Books as evening commuters hurried past under dark umbrellas.',
+      'Inside, the narrow wooden aisles smelled faintly of roasted chestnuts, old paper, and fresh cedar polish.',
+      'Clara paused beside the travel shelf, lifting a worn paperback whose margins were filled with neat pencil notes from a stranger who had visited Kyoto.',
+      'For the first time in months, she forgot to glance at her watch, completely absorbed by a journey she had not yet taken.',
+    ].join('\n\n'),
+  },
+];
+
+export const WRITING_PROMPTS: WritingPrompt[] = [
+  {
+    id: 'wp-remote-work',
+    title: 'Remote Work vs. Office Culture',
+    category: 'IELTS Task 2',
+    level: 'B2',
+    targetWords: 150,
+    promptEn:
+      'Many companies now allow employees to work remotely several days a week. Do the advantages of this trend outweigh the disadvantages?',
+    guidanceVi:
+      'Trình bày quan điểm rõ ràng ngay đoạn mở bài, nêu ít nhất 2 luận điểm có ví dụ cụ thể và dùng từ nối mạch lạc.',
+    usefulPhrases: [
+      'From a practical perspective,',
+      'On the other hand,',
+      'A compelling advantage is that',
+      'Consequently, organizations must balance',
+    ],
+  },
+  {
+    id: 'wp-client-email',
+    title: 'Rescheduling a Project Review Meeting',
+    category: 'Email công việc',
+    level: 'B1',
+    targetWords: 100,
+    promptEn:
+      'Write a polite professional email to a client asking to move Thursday’s product demo to Friday afternoon because your team needs extra time to test a critical feature.',
+    guidanceVi:
+      'Giữ giọng văn lịch sự, chủ động đề xuất khung giờ thay thế và nêu ngắn gọn lý do mang lại lợi ích cho khách hàng.',
+    usefulPhrases: [
+      'I hope your week is going well.',
+      'To ensure we deliver a smooth walkthrough,',
+      'Would Friday at 2:00 PM work on your end?',
+      'Thank you for your flexibility.',
+    ],
+  },
+  {
+    id: 'wp-daily-reflection',
+    title: 'A Skill I Want to Master This Year',
+    category: 'Nhật ký hằng ngày',
+    level: 'A2',
+    targetWords: 90,
+    promptEn:
+      'Describe one skill you are currently practicing, why it matters to you, and what small daily habit helps you stay consistent.',
+    guidanceVi:
+      'Viết tự nhiên như chia sẻ với bạn bè, chú ý chia thì hiện tại đơn / hiện tại tiếp diễn và thêm 1 ví dụ thật.',
+    usefulPhrases: [
+      'Lately, I have been focusing on',
+      'What motivates me most is',
+      'Even on busy days, I try to',
+      'Little by little, I can notice',
+    ],
+  },
+  {
+    id: 'wp-paraphrase-drill',
+    title: 'Paraphrasing & Upgrading Plain Sentences',
+    category: 'Diễn đạt lại',
+    level: 'B2',
+    targetWords: 80,
+    promptEn:
+      'Rewrite this plain paragraph in a sharper, more natural style: "People use phones too much every day. Because of this, they do not sleep well and feel tired at school or work. If they put phones away before bed, they will feel much better."',
+    guidanceVi:
+      'Thay các từ lặp ("people", "phones", "good/better") bằng cách diễn đạt chính xác, kết hợp câu ghép tự nhiên.',
+    usefulPhrases: [
+      'Excessive screen time late at night',
+      'disrupts restorative sleep',
+      'establishing a screen-free wind-down routine',
+      'noticeably sharper energy the following morning',
+    ],
+  },
+  {
+    id: 'wp-travel-memory',
+    title: 'An Unexpected Moment While Traveling',
+    category: 'Kể chuyện',
+    level: 'B1',
+    targetWords: 120,
+    promptEn:
+      'Write about a trip or outing where plans changed unexpectedly, and explain how that surprise turned into a memorable experience.',
+    guidanceVi:
+      'Sử dụng thì quá khứ đơn và quá khứ tiếp diễn xen kẽ, miêu tả âm thanh hoặc cảm giác để câu chuyện sống động.',
+    usefulPhrases: [
+      'We had originally planned to',
+      'Just as we were about to leave,',
+      'To our surprise,',
+      'Looking back, that detour became',
+    ],
+  },
+];
+
+export const STARTER_VOCAB: VocabItem[] = [
+  {
+    id: 'vocab-1',
+    word: 'boundary',
+    phonetic: '/ˈbaʊn.dər.i/',
+    meaningVi: 'ranh giới, giới hạn rõ ràng (về thời gian hoặc không gian)',
+    example: 'This simple boundary trains your brain to enter deep concentration.',
+    sourceLesson: 'Small Habits That Shape Deep Focus',
+    mastered: false,
+    addedAt: '2026-12-01',
+  },
+  {
+    id: 'vocab-2',
+    word: 'misunderstanding',
+    phonetic: '/ˌmɪs.ʌn.dəˈstæn.dɪŋ/',
+    meaningVi: 'sự hiểu lầm, hiểu sai ý',
+    example: 'Editing a message carefully prevents costly misunderstandings later.',
+    sourceLesson: 'Clear Writing in Distributed Teams',
+    mastered: false,
+    addedAt: '2026-12-02',
+  },
+  {
+    id: 'vocab-3',
+    word: 'phenomenon',
+    phonetic: '/fəˈnɒm.ɪ.nən/',
+    meaningVi: 'hiện tượng (tự nhiên hoặc xã hội)',
+    example: 'This phenomenon is known as the urban heat island effect.',
+    sourceLesson: 'Why Urban Canopies Cool Modern Cities',
+    mastered: false,
+    addedAt: '2026-12-03',
+  },
+  {
+    id: 'vocab-4',
+    word: 'consolidation',
+    phonetic: '/kənˌsɒl.ɪˈdeɪ.ʃən/',
+    meaningVi: 'sự củng cố, khắc sâu (trí nhớ)',
+    example: 'Memory consolidation accelerates during deep sleep.',
+    sourceLesson: 'How Sleep Consolidates New Vocabulary',
+    mastered: true,
+    addedAt: '2026-12-04',
+  },
+];
