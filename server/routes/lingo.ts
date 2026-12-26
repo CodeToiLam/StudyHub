@@ -1,4 +1,7 @@
 import type { Express } from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { ThinkingLevel, Type } from '@google/genai';
 import { ai, formatApiError, ttsAi } from '../ai.ts';
 
@@ -11,13 +14,67 @@ interface CachedAudio {
 }
 
 const serverAudioCache = new Map<string, CachedAudio>();
+const DISK_CACHE_DIR = path.resolve(import.meta.dirname, '..', '..', '.cache', 'tts');
+
+function getDiskCachePaths(key: string, contentType: string) {
+  const hash = crypto.createHash('sha256').update(key).digest('hex').slice(0, 32);
+  const ext = contentType.includes('mpeg') ? 'mp3' : 'wav';
+  return {
+    hash,
+    file: path.join(DISK_CACHE_DIR, `${hash}.${ext}`),
+  };
+}
+
+function getAudioCache(key: string, contentType: string): CachedAudio | null {
+  const mem = serverAudioCache.get(key);
+  if (mem) return mem;
+  const { file } = getDiskCachePaths(key, contentType);
+  try {
+    if (fs.existsSync(file)) {
+      const buffer = fs.readFileSync(file);
+      if (buffer.length > 0) {
+        const entry = { buffer, contentType };
+        serverAudioCache.set(key, entry);
+        return entry;
+      }
+    }
+  } catch {
+    // ignore disk cache read errors
+  }
+  return null;
+}
 
 function putAudioCache(key: string, value: CachedAudio) {
-  if (serverAudioCache.size >= 160) {
+  if (serverAudioCache.size >= 240) {
     const oldest = serverAudioCache.keys().next().value;
     if (oldest) serverAudioCache.delete(oldest);
   }
   serverAudioCache.set(key, value);
+  try {
+    fs.mkdirSync(DISK_CACHE_DIR, { recursive: true });
+    const { file } = getDiskCachePaths(key, value.contentType);
+    fs.writeFileSync(file, value.buffer);
+  } catch {
+    // ignore disk cache write errors
+  }
+}
+
+function clearAudioCache(): { removedFiles: number } {
+  serverAudioCache.clear();
+  let removedFiles = 0;
+  try {
+    if (fs.existsSync(DISK_CACHE_DIR)) {
+      for (const name of fs.readdirSync(DISK_CACHE_DIR)) {
+        if (name.endsWith('.wav') || name.endsWith('.mp3')) {
+          fs.unlinkSync(path.join(DISK_CACHE_DIR, name));
+          removedFiles++;
+        }
+      }
+    }
+  } catch {
+    // ignore disk cache cleanup errors
+  }
+  return { removedFiles };
 }
 
 /**
@@ -25,10 +82,17 @@ function putAudioCache(key: string, value: CachedAudio) {
  * Routes keep their original `/api/*` paths for full backward compatibility.
  */
 export function registerLingoRoutes(app: Express) {
+  app.post('/api/tts/cache/clear', (_req, res) => {
+    const { removedFiles } = clearAudioCache();
+    return res.json({ ok: true, removedFiles });
+  });
+
   app.post('/api/tts', async (req, res) => {
     try {
       const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
-      const engine = req.body?.engine === 'google' ? 'google' : 'gemini';
+      const rawEngine = typeof req.body?.engine === 'string' ? req.body.engine : '';
+      const engine =
+        rawEngine === 'google' || rawEngine === 'voicestudio' ? rawEngine : 'gemini';
       const voiceParam = typeof req.body?.voice === 'string' ? req.body.voice.trim() : '';
       const style = typeof req.body?.style === 'string' ? req.body.style.trim().slice(0, 160) : '';
 
@@ -39,10 +103,57 @@ export function registerLingoRoutes(app: Express) {
         return res.status(400).json({ error: 'Đoạn cần đọc quá dài (tối đa 480 ký tự mỗi lượt).' });
       }
 
+      if (engine === 'voicestudio') {
+        const baseUrl = (process.env.VOICESTUDIO_URL || 'http://127.0.0.1:6868').replace(/\/+$/, '');
+        const model = (process.env.VOICESTUDIO_MODEL || '').trim();
+        const voice = (voiceParam || process.env.VOICESTUDIO_VOICE || '').trim();
+        const cacheKey = `voicestudio:${baseUrl}:${model}:${voice}:${rawText}`;
+        const hit = getAudioCache(cacheKey, 'audio/wav');
+        if (hit) {
+          res.setHeader('Content-Type', hit.contentType);
+          res.setHeader('Cache-Control', 'public, max-age=3600');
+          return res.send(hit.buffer);
+        }
+
+        const payload: Record<string, string> = {
+          input: rawText,
+          response_format: 'wav',
+        };
+        if (model) payload.model = model;
+        if (voice) payload.voice = voice;
+
+        let upstream: Response;
+        try {
+          upstream = await fetch(`${baseUrl}/v1/audio/speech`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(8000),
+          });
+        } catch {
+          return res.status(503).json({
+            error: `Không kết nối được VoiceStudio tại ${baseUrl}. Hãy bật ứng dụng VoiceStudio hoặc chuyển sang giọng Google TTS.`,
+          });
+        }
+
+        if (!upstream.ok) {
+          return res.status(502).json({
+            error: `VoiceStudio trả về mã lỗi ${upstream.status}.`,
+          });
+        }
+
+        const contentType = upstream.headers.get('content-type') || 'audio/wav';
+        const buf = Buffer.from(await upstream.arrayBuffer());
+        putAudioCache(cacheKey, { buffer: buf, contentType });
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        return res.send(buf);
+      }
+
       if (engine === 'google') {
         const tl = ALLOWED_GOOGLE_LANGS.has(voiceParam) ? voiceParam : 'en-US';
         const cacheKey = `google:${tl}:${rawText}`;
-        const hit = serverAudioCache.get(cacheKey);
+        const hit = getAudioCache(cacheKey, 'audio/mpeg');
         if (hit) {
           res.setHeader('Content-Type', hit.contentType);
           res.setHeader('Cache-Control', 'public, max-age=3600');
@@ -75,7 +186,7 @@ export function registerLingoRoutes(app: Express) {
 
       const voiceName = ALLOWED_GEMINI_VOICES.has(voiceParam) ? voiceParam : 'Kore';
       const cacheKey = `gemini:${voiceName}:${style}:${rawText}`;
-      const hit = serverAudioCache.get(cacheKey);
+      const hit = getAudioCache(cacheKey, 'audio/wav');
       if (hit) {
         res.setHeader('Content-Type', hit.contentType);
         res.setHeader('Cache-Control', 'public, max-age=3600');

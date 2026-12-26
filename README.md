@@ -43,9 +43,17 @@ set NODE_ENV=production
 npm start
 ```
 
-## Cấu hình AI
+## Cấu hình AI & giọng đọc
 
-Sao chép `.env.example` thành `.env` và điền `GEMINI_API_KEY` nếu muốn dùng giọng Gemini, tạo bài nghe bằng AI, chấm bài viết và tra từ tự động. Không có API key vẫn có thể dùng **Luyện đề**, bài học có sẵn và giọng đọc trình duyệt.
+Sao chép `.env.example` thành `.env` và điền `GEMINI_API_KEY` nếu muốn dùng giọng Gemini (mặc định: **Kore**), tạo bài nghe bằng AI, chấm bài viết và tra từ tự động. Audio đã tạo được **cache ra đĩa** tại `.cache/tts/` và **tải trước** ở nền để phát lại gần như tức thì. Không có API key vẫn có thể dùng **Luyện đề**, bài học có sẵn, Google TTS dự phòng và giọng đọc trình duyệt.
+
+Nếu muốn dùng giọng đọc local từ [VoiceStudio](https://github.com/nasa8x/voice-studio) (khuyến nghị model **Kokoro** cho tốc độ nhanh), mở ứng dụng VoiceStudio ở `http://127.0.0.1:6868` rồi thêm vào `.env` nếu cần đổi cấu hình:
+
+```env
+VOICESTUDIO_URL="http://127.0.0.1:6868"
+VOICESTUDIO_MODEL=""
+VOICESTUDIO_VOICE=""
+```
 
 **Không commit `.env`** vì chứa khóa bí mật; `.gitignore` đã loại trừ file này.
 

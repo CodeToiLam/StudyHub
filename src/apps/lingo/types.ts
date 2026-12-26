@@ -30,19 +30,26 @@ export interface ParsedPassage {
   contentHash: string;
 }
 
-export type DiffTokenType = 'ok' | 'typo' | 'miss' | 'extra';
+export type DiffTokenType = 'ok' | 'typo' | 'wrong' | 'miss' | 'extra';
 
 export interface DiffToken {
   type: DiffTokenType;
   expected?: string;
   typed?: string;
   cleanWord?: string;
+  matchKind?: 'exact' | 'contraction' | 'typo';
+  rejectReason?: 'real_word' | 'distance';
 }
 
 export interface DictationCheckResult {
   tokens: DiffToken[];
   correctCount: number;
   totalCount: number;
+  typoCount: number;
+  wrongCount: number;
+  missingCount: number;
+  extraCount: number;
+  isPassed: boolean;
   accuracyPct: number;
   missedWords: string[];
   autoStarred: boolean;
@@ -124,7 +131,7 @@ export interface WritingReviewResult {
 export interface VoiceChoice {
   id: string;
   label: string;
-  engine: 'gemini' | 'google' | 'webspeech';
+  engine: 'gemini' | 'google' | 'webspeech' | 'voicestudio';
   accent: string;
   voiceParam: string;
   style?: string;

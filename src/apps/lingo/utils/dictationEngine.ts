@@ -7,6 +7,7 @@ import type {
   TextSegment,
   WritingMetrics,
 } from '../types';
+import { isRealEnglishWord } from './englishWords';
 
 export const SPEED_STEPS = [0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.25, 1.5] as const;
 
@@ -19,7 +20,7 @@ export const DICTATION_CONFIG = {
   sentencePauseSec: 0.35,
   googleMaxChars: 175,
   geminiMaxChars: 340,
-  prefetchCount: 2,
+  prefetchCount: 4,
 };
 
 const COMMON_TRANSITIONS = [
@@ -278,7 +279,108 @@ export function normalizeWord(w: string): string {
   return w
     .toLowerCase()
     .replace(/[’‘`]/g, "'")
-    .replace(/[^a-z0-9']/g, '');
+    .replace(/[^a-z0-9']/g, '')
+    .replace(/^'+|'+$/g, '');
+}
+
+const CONTRACTION_EXPANSIONS: Record<string, ReadonlyArray<readonly [string, string]>> = {
+  "i'm": [['i', 'am']],
+  "you're": [['you', 'are']],
+  "we're": [['we', 'are']],
+  "they're": [['they', 'are']],
+  "he's": [['he', 'is'], ['he', 'has']],
+  "she's": [['she', 'is'], ['she', 'has']],
+  "it's": [['it', 'is'], ['it', 'has']],
+  "that's": [['that', 'is'], ['that', 'has']],
+  "there's": [['there', 'is'], ['there', 'has']],
+  "here's": [['here', 'is']],
+  "what's": [['what', 'is'], ['what', 'has']],
+  "who's": [['who', 'is'], ['who', 'has']],
+  "where's": [['where', 'is'], ['where', 'has']],
+  "when's": [['when', 'is'], ['when', 'has']],
+  "why's": [['why', 'is'], ['why', 'has']],
+  "how's": [['how', 'is'], ['how', 'has']],
+  "let's": [['let', 'us']],
+  "i've": [['i', 'have']],
+  "you've": [['you', 'have']],
+  "we've": [['we', 'have']],
+  "they've": [['they', 'have']],
+  "i'll": [['i', 'will']],
+  "you'll": [['you', 'will']],
+  "we'll": [['we', 'will']],
+  "they'll": [['they', 'will']],
+  "he'll": [['he', 'will']],
+  "she'll": [['she', 'will']],
+  "it'll": [['it', 'will']],
+  "that'll": [['that', 'will']],
+  "there'll": [['there', 'will']],
+  "who'll": [['who', 'will']],
+  "i'd": [['i', 'would'], ['i', 'had']],
+  "you'd": [['you', 'would'], ['you', 'had']],
+  "we'd": [['we', 'would'], ['we', 'had']],
+  "they'd": [['they', 'would'], ['they', 'had']],
+  "he'd": [['he', 'would'], ['he', 'had']],
+  "she'd": [['she', 'would'], ['she', 'had']],
+  "it'd": [['it', 'would'], ['it', 'had']],
+  "don't": [['do', 'not']],
+  "doesn't": [['does', 'not']],
+  "didn't": [['did', 'not']],
+  "isn't": [['is', 'not']],
+  "aren't": [['are', 'not']],
+  "wasn't": [['was', 'not']],
+  "weren't": [['were', 'not']],
+  "haven't": [['have', 'not']],
+  "hasn't": [['has', 'not']],
+  "hadn't": [['had', 'not']],
+  "won't": [['will', 'not']],
+  "wouldn't": [['would', 'not']],
+  "can't": [['can', 'not']],
+  cannot: [['can', 'not']],
+  "couldn't": [['could', 'not']],
+  "shouldn't": [['should', 'not']],
+  "mustn't": [['must', 'not']],
+  "musn't": [['must', 'not']],
+  "needn't": [['need', 'not']],
+  "mightn't": [['might', 'not']],
+  "shan't": [['shall', 'not']],
+};
+
+const SINGLE_TOKEN_EQUIVALENTS: ReadonlyArray<readonly [string, string]> = [
+  ["can't", 'cannot'],
+];
+
+function areSingleContractionEquivalent(a: string, b: string): boolean {
+  for (const [left, right] of SINGLE_TOKEN_EQUIVALENTS) {
+    if ((a === left && b === right) || (a === right && b === left)) return true;
+  }
+  return false;
+}
+
+function matchesOneToTwo(single: string, first: string, second: string): boolean {
+  const options = CONTRACTION_EXPANSIONS[single];
+  if (!options) return false;
+  return options.some(([a, b]) => a === first && b === second);
+}
+
+interface GradedToken {
+  raw: string;
+  norm: string;
+}
+
+function tokenizeForGrading(text: string): GradedToken[] {
+  const normalized = text
+    .trim()
+    .replace(/[’‘`]/g, "'")
+    // Treat hyphens / dashes separating word parts (e.g. "forty-five") as spaces
+    // so both "forty-five" and "forty five" grade identically.
+    .replace(/([A-Za-z0-9])[-–—]+([A-Za-z0-9])/g, '$1 $2')
+    .replace(/\s[-–—]+\s/g, ' ');
+
+  if (!normalized) return [];
+  return normalized
+    .split(/\s+/)
+    .map((raw) => ({ raw, norm: normalizeWord(raw) }))
+    .filter((x) => x.norm.length > 0);
 }
 
 export function levenshtein(a: string, b: string): number {
@@ -300,132 +402,378 @@ export function levenshtein(a: string, b: string): number {
   return dp[m][n];
 }
 
+/**
+ * Optimal string alignment (Damerau-Levenshtein) distance: counts insertions,
+ * deletions, substitutions, and adjacent transpositions (e.g. "teh" -> "the") as 1 edit.
+ */
+export function damerauLevenshtein(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+
+  const dp: number[][] = Array.from({ length: m + 1 }, (_, i) => {
+    const row = new Array<number>(n + 1).fill(0);
+    row[0] = i;
+    return row;
+  });
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let val = Math.min(
+        dp[i - 1][j] + 1,
+        dp[i][j - 1] + 1,
+        dp[i - 1][j - 1] + cost,
+      );
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        val = Math.min(val, dp[i - 2][j - 2] + 1);
+      }
+      dp[i][j] = val;
+    }
+  }
+  return dp[m][n];
+}
+
+function isAcceptedMildTypo(
+  expectedNorm: string,
+  typedNorm: string,
+  contextWords: ReadonlySet<string>,
+): boolean {
+  if (expectedNorm === typedNorm) return false;
+  if (expectedNorm.length < 2 || typedNorm.length < 2) return false;
+  if (Math.max(expectedNorm.length, typedNorm.length) < 3) return false;
+  if (damerauLevenshtein(expectedNorm, typedNorm) !== 1) return false;
+  // Duolingo rule: reject a 1-char edit if it produces another valid English word.
+  if (isRealEnglishWord(typedNorm)) return false;
+  if (contextWords.has(typedNorm)) return false;
+  return true;
+}
+
+export interface TargetHintWord {
+  word: string;
+  index: number;
+  total: number;
+}
+
+function stripOuterPunctuation(word: string): string {
+  return word.replace(/^[^A-Za-z0-9']+|[^A-Za-z0-9']+$/g, '');
+}
+
+/**
+ * Determines which word of `expectedText` the learner is currently typing,
+ * taking caret position, hyphenated words, and common contractions into account.
+ */
+export function getCurrentTargetHintWord(
+  expectedText: string,
+  userInput: string,
+  caretIndex?: number,
+): TargetHintWord | null {
+  const expDisplayWords = expectedText.trim().split(/\s+/).filter(Boolean);
+  if (!expDisplayWords.length) return null;
+
+  const clampedCaret =
+    typeof caretIndex === 'number'
+      ? Math.max(0, Math.min(caretIndex, userInput.length))
+      : userInput.length;
+  const beforeCaret = userInput.slice(0, clampedCaret);
+
+  if (!beforeCaret.trim()) {
+    const clean = stripOuterPunctuation(expDisplayWords[0]) || expDisplayWords[0];
+    return { word: clean, index: 0, total: expDisplayWords.length };
+  }
+
+  // Only tokens completed before trailing whitespace advance the word cursor.
+  const hasTrailingSpace = /\s$/.test(beforeCaret);
+  const rawUserTokens = beforeCaret.trim().split(/\s+/).filter(Boolean);
+  const completedRaw = hasTrailingSpace ? rawUserTokens : rawUserTokens.slice(0, -1);
+  const completedNorms = completedRaw
+    .flatMap((tok) => tokenizeForGrading(tok))
+    .map((t) => t.norm);
+
+  let expIdx = 0;
+  let usrIdx = 0;
+  while (expIdx < expDisplayWords.length && usrIdx < completedNorms.length) {
+    const expParts = tokenizeForGrading(expDisplayWords[expIdx]).map((t) => t.norm);
+    if (!expParts.length) {
+      expIdx++;
+      continue;
+    }
+
+    // Hyphenated word like "forty-five" (multiple parts inside 1 display word)
+    if (expParts.length > 1) {
+      const remaining = completedNorms.length - usrIdx;
+      if (remaining >= expParts.length) {
+        expIdx++;
+        usrIdx += expParts.length;
+        continue;
+      }
+      // Still partway through the hyphenated word; keep hinting it.
+      break;
+    }
+
+    const expSingle = expParts[0];
+
+    // 1 expected contraction matched by 2 completed user words (e.g. "I'm" <- "I am ")
+    if (
+      usrIdx + 1 < completedNorms.length &&
+      matchesOneToTwo(expSingle, completedNorms[usrIdx], completedNorms[usrIdx + 1])
+    ) {
+      expIdx++;
+      usrIdx += 2;
+      continue;
+    }
+
+    // Partial contraction expansion (e.g. expected "I'm", typed "I " so far)
+    const expOptions = CONTRACTION_EXPANSIONS[expSingle];
+    if (
+      usrIdx + 1 === completedNorms.length &&
+      expOptions &&
+      expOptions.some(([first]) => first === completedNorms[usrIdx])
+    ) {
+      break;
+    }
+
+    // 2 expected words matched by 1 completed user contraction (e.g. "I am" <- "I'm ")
+    if (expIdx + 1 < expDisplayWords.length) {
+      const nextParts = tokenizeForGrading(expDisplayWords[expIdx + 1]).map((t) => t.norm);
+      if (
+        nextParts.length === 1 &&
+        matchesOneToTwo(completedNorms[usrIdx], expSingle, nextParts[0])
+      ) {
+        expIdx += 2;
+        usrIdx++;
+        continue;
+      }
+    }
+
+    expIdx++;
+    usrIdx++;
+  }
+
+  while (expIdx < expDisplayWords.length && tokenizeForGrading(expDisplayWords[expIdx]).length === 0) {
+    expIdx++;
+  }
+
+  if (expIdx >= expDisplayWords.length) {
+    return null;
+  }
+
+  const clean = stripOuterPunctuation(expDisplayWords[expIdx]) || expDisplayWords[expIdx];
+  return { word: clean, index: expIdx, total: expDisplayWords.length };
+}
+
+type AlignOpKind =
+  | 'exact'
+  | 'contraction-1-1'
+  | 'contraction-1-2'
+  | 'contraction-2-1'
+  | 'typo'
+  | 'wrong'
+  | 'miss'
+  | 'extra';
+
 export function evaluateDictation(
   expectedText: string,
   userInput: string,
   autoStarBelowPct = DICTATION_CONFIG.autoStarBelowPct,
 ): DictationCheckResult {
-  const expItems = expectedText
-    .trim()
-    .split(/\s+/)
-    .map((raw) => ({ raw, norm: normalizeWord(raw) }))
-    .filter((x) => x.norm.length > 0);
-
-  const usrItems = (userInput.trim() ? userInput.trim().split(/\s+/) : [])
-    .map((raw) => ({ raw, norm: normalizeWord(raw) }))
-    .filter((x) => x.norm.length > 0);
+  const expItems = tokenizeForGrading(expectedText);
+  const usrItems = tokenizeForGrading(userInput);
 
   const m = expItems.length;
   const n = usrItems.length;
-  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
 
-  for (let i = m - 1; i >= 0; i--) {
-    for (let j = n - 1; j >= 0; j--) {
-      dp[i][j] =
-        expItems[i].norm === usrItems[j].norm
-          ? dp[i + 1][j + 1] + 1
-          : Math.max(dp[i + 1][j], dp[i][j + 1]);
+  const contextWords = new Set<string>();
+  for (const item of expItems) {
+    contextWords.add(item.norm);
+  }
+
+  const INF = Number.POSITIVE_INFINITY;
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(INF));
+  const prevOp: Array<Array<AlignOpKind | null>> = Array.from({ length: m + 1 }, () =>
+    new Array<AlignOpKind | null>(n + 1).fill(null),
+  );
+
+  dp[0][0] = 0;
+
+  for (let i = 0; i <= m; i++) {
+    for (let j = 0; j <= n; j++) {
+      if (i === 0 && j === 0) continue;
+
+      let best = INF;
+      let bestOp: AlignOpKind | null = null;
+
+      const consider = (cost: number, op: AlignOpKind) => {
+        if (cost < best) {
+          best = cost;
+          bestOp = op;
+        }
+      };
+
+      // Zero-cost matches (exact & contractions) are evaluated first so ties favor them.
+      if (i >= 1 && j >= 1) {
+        if (expItems[i - 1].norm === usrItems[j - 1].norm) {
+          consider(dp[i - 1][j - 1], 'exact');
+        } else if (areSingleContractionEquivalent(expItems[i - 1].norm, usrItems[j - 1].norm)) {
+          consider(dp[i - 1][j - 1], 'contraction-1-1');
+        }
+      }
+      if (i >= 1 && j >= 2) {
+        if (matchesOneToTwo(expItems[i - 1].norm, usrItems[j - 2].norm, usrItems[j - 1].norm)) {
+          consider(dp[i - 1][j - 2], 'contraction-1-2');
+        }
+      }
+      if (i >= 2 && j >= 1) {
+        if (matchesOneToTwo(usrItems[j - 1].norm, expItems[i - 2].norm, expItems[i - 1].norm)) {
+          consider(dp[i - 2][j - 1], 'contraction-2-1');
+        }
+      }
+
+      // Mild 1-character typo tolerance (non-real-word only)
+      if (i >= 1 && j >= 1) {
+        const expNorm = expItems[i - 1].norm;
+        const usrNorm = usrItems[j - 1].norm;
+        if (isAcceptedMildTypo(expNorm, usrNorm, contextWords)) {
+          consider(dp[i - 1][j - 1] + 0.25, 'typo');
+        }
+      }
+
+      // Insertion / deletion
+      if (i >= 1) {
+        consider(dp[i - 1][j] + 1, 'miss');
+      }
+      if (j >= 1) {
+        consider(dp[i][j - 1] + 1, 'extra');
+      }
+
+      // Rejected substitution (real-word 1-char collision or distance > 1)
+      if (i >= 1 && j >= 1) {
+        consider(dp[i - 1][j - 1] + 1.5, 'wrong');
+      }
+
+      dp[i][j] = best;
+      prevOp[i][j] = bestOp;
     }
   }
 
-  type RawOp =
-    | { type: 'ok'; exp: string; expNorm: string }
-    | { type: 'miss'; exp: string; expNorm: string }
-    | { type: 'extra'; usr: string; usrNorm: string };
-
-  const ops: RawOp[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < m && j < n) {
-    if (expItems[i].norm === usrItems[j].norm) {
-      ops.push({ type: 'ok', exp: expItems[i].raw, expNorm: expItems[i].norm });
-      i++;
-      j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      ops.push({ type: 'miss', exp: expItems[i].raw, expNorm: expItems[i].norm });
-      i++;
-    } else {
-      ops.push({ type: 'extra', usr: usrItems[j].raw, usrNorm: usrItems[j].norm });
-      j++;
-    }
-  }
-  while (i < m) {
-    ops.push({ type: 'miss', exp: expItems[i].raw, expNorm: expItems[i].norm });
-    i++;
-  }
-  while (j < n) {
-    ops.push({ type: 'extra', usr: usrItems[j].raw, usrNorm: usrItems[j].norm });
-    j++;
-  }
-
-  const tokens: DiffToken[] = [];
+  const tokensReversed: DiffToken[] = [];
   const missedWordsSet = new Set<string>();
   let correctCount = 0;
-  let idx = 0;
+  let typoCount = 0;
+  let wrongCount = 0;
+  let missingCount = 0;
+  let extraCount = 0;
 
-  while (idx < ops.length) {
-    const cur = ops[idx];
-    if (cur.type === 'ok') {
+  let i = m;
+  let j = n;
+  while (i > 0 || j > 0) {
+    const op = prevOp[i][j];
+    if (op === 'exact') {
       correctCount++;
-      tokens.push({ type: 'ok', expected: cur.exp, cleanWord: cur.expNorm });
-      idx++;
-      continue;
-    }
-
-    const misses: Extract<RawOp, { type: 'miss' }>[] = [];
-    const extras: Extract<RawOp, { type: 'extra' }>[] = [];
-    while (idx < ops.length && ops[idx].type !== 'ok') {
-      const op = ops[idx];
-      if (op.type === 'miss') misses.push(op);
-      else if (op.type === 'extra') extras.push(op);
-      idx++;
-    }
-
-    const pairs = Math.min(misses.length, extras.length);
-    for (let k = 0; k < pairs; k++) {
-      const dist = levenshtein(misses[k].expNorm, extras[k].usrNorm);
-      const maxLen = Math.max(misses[k].expNorm.length, extras[k].usrNorm.length, 1);
-      missedWordsSet.add(misses[k].expNorm);
-      if (dist / maxLen <= 0.65 || (misses.length === 1 && extras.length === 1)) {
-        tokens.push({
-          type: 'typo',
-          typed: extras[k].usr,
-          expected: misses[k].exp,
-          cleanWord: misses[k].expNorm,
-        });
-      } else {
-        tokens.push({
-          type: 'miss',
-          expected: misses[k].exp,
-          cleanWord: misses[k].expNorm,
-        });
-        tokens.push({
-          type: 'extra',
-          typed: extras[k].usr,
-        });
-      }
-    }
-    for (let k = pairs; k < misses.length; k++) {
-      missedWordsSet.add(misses[k].expNorm);
-      tokens.push({
+      tokensReversed.push({
+        type: 'ok',
+        expected: expItems[i - 1].raw,
+        cleanWord: expItems[i - 1].norm,
+        matchKind: 'exact',
+      });
+      i--;
+      j--;
+    } else if (op === 'contraction-1-1') {
+      correctCount++;
+      tokensReversed.push({
+        type: 'ok',
+        expected: expItems[i - 1].raw,
+        typed: usrItems[j - 1].raw,
+        cleanWord: expItems[i - 1].norm,
+        matchKind: 'contraction',
+      });
+      i--;
+      j--;
+    } else if (op === 'contraction-1-2') {
+      correctCount++;
+      tokensReversed.push({
+        type: 'ok',
+        expected: expItems[i - 1].raw,
+        typed: `${usrItems[j - 2].raw} ${usrItems[j - 1].raw}`,
+        cleanWord: expItems[i - 1].norm,
+        matchKind: 'contraction',
+      });
+      i--;
+      j -= 2;
+    } else if (op === 'contraction-2-1') {
+      correctCount += 2;
+      tokensReversed.push({
+        type: 'ok',
+        expected: `${expItems[i - 2].raw} ${expItems[i - 1].raw}`,
+        typed: usrItems[j - 1].raw,
+        cleanWord: `${expItems[i - 2].norm} ${expItems[i - 1].norm}`,
+        matchKind: 'contraction',
+      });
+      i -= 2;
+      j--;
+    } else if (op === 'typo') {
+      correctCount++;
+      typoCount++;
+      tokensReversed.push({
+        type: 'typo',
+        typed: usrItems[j - 1].raw,
+        expected: expItems[i - 1].raw,
+        cleanWord: expItems[i - 1].norm,
+        matchKind: 'typo',
+      });
+      i--;
+      j--;
+    } else if (op === 'wrong') {
+      wrongCount++;
+      const expItem = expItems[i - 1];
+      const usrItem = usrItems[j - 1];
+      const dist = damerauLevenshtein(expItem.norm, usrItem.norm);
+      const isOtherWord = isRealEnglishWord(usrItem.norm) || contextWords.has(usrItem.norm);
+      missedWordsSet.add(expItem.norm);
+      tokensReversed.push({
+        type: 'wrong',
+        typed: usrItem.raw,
+        expected: expItem.raw,
+        cleanWord: expItem.norm,
+        rejectReason: dist === 1 && isOtherWord ? 'real_word' : 'distance',
+      });
+      i--;
+      j--;
+    } else if (op === 'miss') {
+      missingCount++;
+      missedWordsSet.add(expItems[i - 1].norm);
+      tokensReversed.push({
         type: 'miss',
-        expected: misses[k].exp,
-        cleanWord: misses[k].expNorm,
+        expected: expItems[i - 1].raw,
+        cleanWord: expItems[i - 1].norm,
       });
-    }
-    for (let k = pairs; k < extras.length; k++) {
-      tokens.push({
+      i--;
+    } else {
+      extraCount++;
+      tokensReversed.push({
         type: 'extra',
-        typed: extras[k].usr,
+        typed: usrItems[j - 1].raw,
       });
+      j--;
     }
   }
 
-  const accuracyPct = m > 0 ? Math.round((correctCount / m) * 100) : 100;
+  const tokens = tokensReversed.reverse();
+  const isPassed = wrongCount === 0 && missingCount === 0 && extraCount === 0;
+  const denom = m + extraCount;
+  const accuracyPct = denom > 0 ? Math.round((correctCount / denom) * 100) : 100;
+
   return {
     tokens,
     correctCount,
     totalCount: m,
+    typoCount,
+    wrongCount,
+    missingCount,
+    extraCount,
+    isPassed,
     accuracyPct,
     missedWords: Array.from(missedWordsSet),
     autoStarred: autoStarBelowPct > 0 && accuracyPct < autoStarBelowPct,

@@ -29,6 +29,13 @@ export function formatApiError(err: unknown): { status: number; message: string 
     };
   }
   if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
+    if (msg.includes('PerDay') || msg.includes('per day')) {
+      return {
+        status: 429,
+        message:
+          'API key Gemini (gói Free) đã hết lượt gọi trong ngày. Bạn có thể chuyển sang giọng trình duyệt Edge (Natural), Google TTS hoặc VoiceStudio Local.',
+      };
+    }
     return {
       status: 429,
       message:

@@ -41,9 +41,11 @@
   user-select: none;
 }
 
-.blur-study-peeking {
-  filter: none;
-  user-select: text;
+.blur-word-hint {
+  filter: blur(2.2px);
+  opacity: 0.42;
+  user-select: none;
+  pointer-events: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

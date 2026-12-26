@@ -3,12 +3,14 @@ import {
   BookmarkPlus,
   Check,
   Copy,
+  Download,
   Edit3,
   Eye,
   EyeOff,
   FileUp,
   Keyboard,
   Lightbulb,
+  Loader2,
   Pause,
   Play,
   RotateCcw,
@@ -30,18 +32,25 @@ import { BUILTIN_VOICES } from '../data/lessons';
 import {
   DICTATION_CONFIG,
   SPEED_STEPS,
+  type TargetHintWord,
   buildProgressiveHint,
   evaluateDictation,
   formatTime,
+  getCurrentTargetHintWord,
   getNextPlayableIndex,
   parsePassage,
   parseSrtToPlainText,
   splitTextIntoSubChunks,
 } from '../utils/dictationEngine';
 import {
+  cancelWebSpeech,
+  clearPrefetchQueue,
+  clearTtsCache,
+  countCachedSegments,
   fetchAudioWithFallback,
   getBrowserEnglishVoices,
   prefetchSegmentAudio,
+  preloadLessonAudio,
   pronounceWordQuick,
   resolveVoiceChoice,
   speakViaWebSpeech,
@@ -76,6 +85,8 @@ const PAUSE_OPTIONS = [
   { value: -1, label: 'Tự dừng chờ viết xong' },
 ];
 
+const WORD_HINT_DURATION_MS = 5000;
+
 const SPLIT_OPTIONS: { value: SplitMode; label: string }[] = [
   { value: 'clause', label: 'Tách cụm ngắn' },
   { value: 'sentence', label: 'Tách theo câu' },
@@ -106,14 +117,19 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
   const [isPaused, setIsPaused] = useState(false);
   const [waitingForNext, setWaitingForNext] = useState(false);
   const [statusMessage, setStatusMessage] = useState(
-    'Sẵn sàng luyện nghe · Phím Space để phát, R nghe lại, B che chữ, V gợi ý từ',
+    'Sẵn sàng luyện nghe · Phím Space để phát, R nghe lại, B che chữ, 2 gợi ý mờ từ đang viết',
   );
   const [subElapsedBase, setSubElapsedBase] = useState(0);
 
-  const [isPeeking, setIsPeeking] = useState(false);
+  const [blurredHint, setBlurredHint] = useState<
+    (TargetHintWord & { expiresAt: number; remainingMs: number }) | null
+  >(null);
+  const blurredHintTimeoutRef = useRef<number | null>(null);
+  const blurredHintIntervalRef = useRef<number | null>(null);
   const [hintWordCount, setHintWordCount] = useState(0);
   const hintWordCountRef = useRef(0);
   const [dictationInput, setDictationInput] = useState('');
+  const dictationInputRef = useRef('');
   const [dictationResult, setDictationResult] = useState<DictationCheckResult | null>(null);
 
   const [isEditingText, setIsEditingText] = useState(false);
@@ -124,8 +140,18 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
   const [draggingSliderVal, setDraggingSliderVal] = useState<number | null>(null);
 
   const [browserVoices, setBrowserVoices] = useState<VoiceChoice[]>([]);
+  const [preloadState, setPreloadState] = useState<{
+    running: boolean;
+    done: number;
+    total: number;
+    failed: number;
+    errorMsg?: string;
+  }>({ running: false, done: 0, total: 0, failed: 0 });
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const preloadAbortRef = useRef<AbortController | null>(null);
+  const prevContentHashRef = useRef<string | null>(null);
+  const clearCachePromiseRef = useRef<Promise<void> | null>(null);
   const sessionIdRef = useRef(0);
   const timersRef = useRef<Set<number>>(new Set());
   const activeSegRef = useRef<HTMLSpanElement | null>(null);
@@ -193,6 +219,157 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
     };
   }, []);
 
+  const cancelPreload = useCallback(() => {
+    preloadAbortRef.current?.abort();
+    preloadAbortRef.current = null;
+    clearPrefetchQueue();
+    setPreloadState((prev) => ({ ...prev, running: false }));
+  }, []);
+
+  const startPreloadLesson = useCallback(
+    async (startIdx?: number, silent = false) => {
+      const segs = stateRef.current.segments;
+      const voice = stateRef.current.voice;
+      if (!segs.length || voice.engine === 'webspeech') return;
+
+      const texts = segs.map((s) => s.text);
+      const alreadyCached = countCachedSegments(texts, voice);
+      if (alreadyCached >= texts.length) {
+        setPreloadState({ running: false, done: texts.length, total: texts.length, failed: 0 });
+        if (!silent) onToast(`Cả bài đã sẵn sàng (${texts.length}/${texts.length} câu).`);
+        return;
+      }
+
+      if (preloadAbortRef.current) {
+        if (silent) return;
+        preloadAbortRef.current.abort();
+      }
+
+      clearPrefetchQueue();
+      const controller = new AbortController();
+      preloadAbortRef.current = controller;
+      setPreloadState({ running: true, done: alreadyCached, total: texts.length, failed: 0, errorMsg: undefined });
+      if (!silent) {
+        onToast(`Đang tải sẵn giọng đọc cho ${texts.length} câu...`);
+      }
+
+      const result = await (async () => {
+        if (clearCachePromiseRef.current) {
+          await clearCachePromiseRef.current;
+          if (controller.signal.aborted) return { done: 0, failed: 0, fatalError: undefined };
+        }
+        return preloadLessonAudio(
+          texts,
+          voice,
+          startIdx ?? stateRef.current.currentIndex,
+          (done, total, failed) => {
+            if (controller.signal.aborted) return;
+            setPreloadState({ running: true, done, total, failed });
+          },
+          controller.signal,
+        );
+      })();
+
+      if (preloadAbortRef.current === controller) {
+        preloadAbortRef.current = null;
+      }
+      if (controller.signal.aborted) return;
+
+      const finalCached = countCachedSegments(texts, voice);
+      setPreloadState({
+        running: false,
+        done: finalCached,
+        total: texts.length,
+        failed: result.failed,
+        errorMsg: result.fatalError,
+      });
+      if (result.fatalError) {
+        onToast(result.fatalError);
+      } else if (!silent) {
+        if (result.failed > 0) {
+          onToast(`Đã tải ${finalCached}/${texts.length} câu (${result.failed} câu lỗi tạm thời).`);
+        } else {
+          onToast(`Đã tải sẵn cả bài (${finalCached}/${texts.length} câu) — phát & lặp tức thì!`);
+        }
+      }
+    },
+    [onToast],
+  );
+
+  // Auto-delete old lesson audio from RAM and disk (.cache/tts/) when switching to a different lesson.
+  useEffect(() => {
+    preloadAbortRef.current?.abort();
+    preloadAbortRef.current = null;
+    clearPrefetchQueue();
+
+    const prevHash = prevContentHashRef.current;
+    prevContentHashRef.current = parsed.contentHash;
+    const isLessonChanged = prevHash !== null && prevHash !== parsed.contentHash;
+
+    if (isLessonChanged) {
+      const clearPromise = clearTtsCache().finally(() => {
+        if (clearCachePromiseRef.current === clearPromise) {
+          clearCachePromiseRef.current = null;
+        }
+      });
+      clearCachePromiseRef.current = clearPromise;
+      setPreloadState({
+        running: false,
+        done: activeVoice.engine === 'webspeech' ? parsed.segments.length : 0,
+        total: parsed.segments.length,
+        failed: 0,
+      });
+    } else {
+      const texts = parsed.segments.map((s) => s.text);
+      const cached =
+        activeVoice.engine === 'webspeech' ? texts.length : countCachedSegments(texts, activeVoice);
+      setPreloadState({ running: false, done: cached, total: texts.length, failed: 0 });
+    }
+
+    return () => {
+      preloadAbortRef.current?.abort();
+      preloadAbortRef.current = null;
+    };
+  }, [parsed.contentHash, parsed.segments, activeVoice]);
+
+  // Preload current + upcoming segments on lesson/index/voice change so Play starts immediately.
+  useEffect(() => {
+    if (!isActive || activeVoice.engine === 'webspeech' || !parsed.segments.length || preloadState.running) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      if (clearCachePromiseRef.current) {
+        await clearCachePromiseRef.current;
+      }
+      if (cancelled || preloadAbortRef.current) return;
+      for (let offset = 0; offset <= DICTATION_CONFIG.prefetchCount; offset++) {
+        const seg = parsed.segments[currentIndex + offset];
+        if (seg) {
+          prefetchSegmentAudio(seg.text, activeVoice);
+        }
+      }
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [isActive, parsed.contentHash, parsed.segments, currentIndex, activeVoice, preloadState.running]);
+
+  useEffect(() => {
+    dictationInputRef.current = dictationInput;
+  }, [dictationInput]);
+
+  const clearBlurredWordHint = useCallback(() => {
+    if (blurredHintTimeoutRef.current !== null) {
+      window.clearTimeout(blurredHintTimeoutRef.current);
+      blurredHintTimeoutRef.current = null;
+    }
+    if (blurredHintIntervalRef.current !== null) {
+      window.clearInterval(blurredHintIntervalRef.current);
+      blurredHintIntervalRef.current = null;
+    }
+    setBlurredHint(null);
+  }, []);
+
   // Create persistent audio element once
   useEffect(() => {
     const audio = new Audio();
@@ -205,10 +382,14 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
         window.clearInterval(id);
       });
       timersRef.current.clear();
-      audio.pause();
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
+      if (blurredHintTimeoutRef.current !== null) {
+        window.clearTimeout(blurredHintTimeoutRef.current);
       }
+      if (blurredHintIntervalRef.current !== null) {
+        window.clearInterval(blurredHintIntervalRef.current);
+      }
+      audio.pause();
+      cancelWebSpeech();
     };
   }, []);
 
@@ -253,13 +434,14 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
   useEffect(() => {
     hintWordCountRef.current = 0;
     setHintWordCount(0);
+    clearBlurredWordHint();
     setDictationInput('');
     setDictationResult(null);
     setSubElapsedBase(0);
     if (activeSegRef.current && !isEditingText) {
       activeSegRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
-  }, [currentIndex, isEditingText]);
+  }, [clearBlurredWordHint, currentIndex, isEditingText]);
 
   const clearSessionTimers = useCallback(() => {
     timersRef.current.forEach((id) => {
@@ -281,9 +463,7 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
         // ignore
       }
     }
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
+    cancelWebSpeech();
   }, [clearSessionTimers]);
 
   const sleepCancellable = useCallback(
@@ -338,7 +518,11 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
           audio.ontimeupdate = null;
         };
 
-        audio.src = url;
+        if (audio.src === url) {
+          audio.currentTime = 0;
+        } else {
+          audio.src = url;
+        }
         audio.playbackRate = stateRef.current.prefs.rate;
         audio.preservesPitch = true;
 
@@ -418,17 +602,24 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
       setIsPaused(false);
       setWaitingForNext(false);
 
+      // Automatically pre-generate & cache the whole lesson so later sentences and repeats never stutter.
+      if (stateRef.current.voice.engine !== 'webspeech') {
+        void startPreloadLesson(clampedStart, true);
+      }
+
       let idx = clampedStart;
       while (idx < stateRef.current.segments.length && sessionIdRef.current === mySession) {
         const seg = stateRef.current.segments[idx];
         setCurrentIndex(idx);
         setSubElapsedBase(0);
 
-        // Prefetch upcoming segments
-        for (let p = 1; p <= DICTATION_CONFIG.prefetchCount; p++) {
-          const nextSeg = stateRef.current.segments[idx + p];
-          if (nextSeg) {
-            prefetchSegmentAudio(nextSeg.text, stateRef.current.voice);
+        // Prefetch upcoming segments when whole-lesson preload is not already running.
+        if (!preloadAbortRef.current) {
+          for (let p = 1; p <= DICTATION_CONFIG.prefetchCount; p++) {
+            const nextSeg = stateRef.current.segments[idx + p];
+            if (nextSeg) {
+              prefetchSegmentAudio(nextSeg.text, stateRef.current.voice);
+            }
           }
         }
 
@@ -448,7 +639,7 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
             await speakSingleSegment(seg, mySession);
           } catch {
             if (sessionIdRef.current !== mySession) return;
-            setStatusMessage(`Chuyển sang giọng trình duyệt cho câu ${idx + 1}...`);
+            setStatusMessage(`Lỗi giọng đọc, chuyển sang giọng dự phòng cho câu ${idx + 1}...`);
             try {
               await speakViaWebSpeech(seg.text, stateRef.current.prefs.rate);
             } catch {
@@ -521,7 +712,7 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
         setStatusMessage('Hoàn thành bài nghe! Nhấn Space hoặc R để luyện lại.');
       }
     },
-    [cancelPlaybackAudio, onToast, sleepCancellable, speakSingleSegment],
+    [cancelPlaybackAudio, onToast, sleepCancellable, speakSingleSegment, startPreloadLesson],
   );
 
   const stopReading = useCallback(() => {
@@ -536,9 +727,9 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
   // Stop playback when the user moves to the exam workspace.
   useEffect(() => {
     if (isActive) return;
-    setIsPeeking(false);
+    clearBlurredWordHint();
     if (isPlaying || isPaused || waitingForNext) stopReading();
-  }, [isActive, isPlaying, isPaused, waitingForNext, stopReading]);
+  }, [clearBlurredWordHint, isActive, isPlaying, isPaused, waitingForNext, stopReading]);
 
   const jumpToSegment = useCallback(
     (targetIdx: number, autoPlay: boolean, toastLabel?: string) => {
@@ -656,16 +847,61 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
       const next = !stateRef.current.prefs.blurText;
       onUpdatePrefs({ blurText: next });
       if (!next) {
-        setIsPeeking(false);
         hintWordCountRef.current = 0;
         setHintWordCount(0);
       }
       if (announce) {
-        onToast(next ? 'Đã BẬT che mờ chữ (Giữ H / 2 hé xem, V gợi ý từ)' : 'Đã TẮT che mờ chữ');
+        onToast(next ? 'Đã BẬT che mờ chữ (Bấm 2 gợi ý mờ từ đang viết, V gợi ý từng từ)' : 'Đã TẮT che mờ chữ');
       }
     },
     [onToast, onUpdatePrefs],
   );
+
+  const triggerBlurredWordHint = useCallback(() => {
+    const seg = stateRef.current.segments[stateRef.current.currentIndex];
+    if (!seg) return;
+
+    const inputEl = dictInputRef.current;
+    const text = dictationInputRef.current;
+    const caretPos =
+      inputEl && document.activeElement === inputEl && typeof inputEl.selectionStart === 'number'
+        ? inputEl.selectionStart
+        : text.length;
+
+    const target = getCurrentTargetHintWord(seg.text, text, caretPos);
+    if (!target) {
+      clearBlurredWordHint();
+      onToast('Bạn đã gõ đủ số từ của câu này.');
+      return;
+    }
+
+    if (blurredHintTimeoutRef.current !== null) {
+      window.clearTimeout(blurredHintTimeoutRef.current);
+    }
+    if (blurredHintIntervalRef.current !== null) {
+      window.clearInterval(blurredHintIntervalRef.current);
+    }
+
+    const expiresAt = Date.now() + WORD_HINT_DURATION_MS;
+    setBlurredHint({
+      ...target,
+      expiresAt,
+      remainingMs: WORD_HINT_DURATION_MS,
+    });
+
+    blurredHintIntervalRef.current = window.setInterval(() => {
+      const rem = Math.max(0, expiresAt - Date.now());
+      setBlurredHint((prev) => (prev ? { ...prev, remainingMs: rem } : null));
+      if (rem <= 0 && blurredHintIntervalRef.current !== null) {
+        window.clearInterval(blurredHintIntervalRef.current);
+        blurredHintIntervalRef.current = null;
+      }
+    }, 100);
+
+    blurredHintTimeoutRef.current = window.setTimeout(() => {
+      clearBlurredWordHint();
+    }, WORD_HINT_DURATION_MS);
+  }, [clearBlurredWordHint, onToast]);
 
   const revealNextHintWord = useCallback(() => {
     const seg = stateRef.current.segments[stateRef.current.currentIndex];
@@ -778,7 +1014,7 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey) return;
       if (e.code === 'Escape') {
-        setIsPeeking(false);
+        clearBlurredWordHint();
         setShowShortcuts(false);
         return;
       }
@@ -830,9 +1066,9 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
       } else if (e.code === 'KeyB' || (!e.shiftKey && e.code === 'Digit1')) {
         e.preventDefault();
         toggleBlurMode(true);
-      } else if (e.code === 'KeyH' || (!e.shiftKey && e.code === 'Digit2')) {
+      } else if (!e.shiftKey && e.code === 'Digit2') {
         e.preventDefault();
-        if (stateRef.current.prefs.blurText) setIsPeeking(true);
+        triggerBlurredWordHint();
       } else if (e.code === 'KeyV') {
         e.preventDefault();
         revealNextHintWord();
@@ -845,24 +1081,13 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
       }
     };
 
-    const handleKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'KeyH' || e.key === 'h' || e.key === 'H' || e.code === 'Digit2') {
-        setIsPeeking(false);
-      }
-    };
-
-    const handleWindowBlur = () => setIsPeeking(false);
-
     window.addEventListener('keydown', handleKeyDown, true);
-    window.addEventListener('keyup', handleKeyUp, true);
-    window.addEventListener('blur', handleWindowBlur);
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
-      window.removeEventListener('keyup', handleKeyUp, true);
-      window.removeEventListener('blur', handleWindowBlur);
     };
   }, [
     isActive,
+    clearBlurredWordHint,
     handleSetRepeat,
     jumpToSegment,
     replayCurrentSegment,
@@ -871,6 +1096,7 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
     toggleBlurMode,
     togglePlayPause,
     toggleStarCurrent,
+    triggerBlurredWordHint,
   ]);
 
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1021,7 +1247,7 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
               <div><kbd className="mr-1.5 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">←/→ · Num 4/6</kbd>Lùi / Sang câu</div>
               <div><kbd className="mr-1.5 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">↑ / ↓</kbd>Tăng / Giảm tốc độ</div>
               <div><kbd className="mr-1.5 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">B / 1</kbd>Che mờ / Hiện chữ</div>
-              <div><kbd className="mr-1.5 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">H / 2</kbd>Giữ để hé xem</div>
+              <div><kbd className="mr-1.5 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">2</kbd>Gợi ý mờ từ đang viết (5s)</div>
               <div><kbd className="mr-1.5 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">V</kbd>Gợi ý từng từ</div>
               <div><kbd className="mr-1.5 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">S</kbd>Đánh dấu câu khó</div>
               <div><kbd className="mr-1.5 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">0</kbd>Lặp mãi 1 câu</div>
@@ -1165,16 +1391,16 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
                 <p
                   data-testid="active-segment-text"
                   className={`leading-relaxed text-slate-900 transition-[filter,opacity] duration-150 dark:text-slate-50 ${
-                    prefs.blurText && !isPeeking ? 'blur-study opacity-70' : 'blur-study-peeking'
+                    prefs.blurText ? 'blur-study opacity-70' : ''
                   }`}
                   style={{ fontSize: `${prefs.fontSize}px` }}
                 >
                   {curSeg ? curSeg.text : 'Dán văn bản Tiếng Anh hoặc chọn bài trong Thư viện để bắt đầu.'}
                 </p>
 
-                {prefs.blurText && !isPeeking && hintWordCount === 0 && (
+                {prefs.blurText && hintWordCount === 0 && (
                   <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-lg bg-slate-900/5 px-4 text-center text-xs font-medium text-slate-700 dark:bg-slate-950/35 dark:text-slate-200">
-                    Đang che chữ — Giữ phím H hoặc 2 để hé xem, bấm V để gợi ý từng từ
+                    Đang che chữ — Bấm phím 2 để gợi ý mờ từ đang viết (5s), bấm V để gợi ý từng từ
                   </div>
                 )}
               </div>
@@ -1217,27 +1443,22 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
 
                 <button
                   type="button"
-                  disabled={!prefs.blurText}
-                  onMouseDown={() => prefs.blurText && setIsPeeking(true)}
-                  onMouseUp={() => setIsPeeking(false)}
-                  onMouseLeave={() => setIsPeeking(false)}
-                  onTouchStart={(e) => {
-                    e.preventDefault();
-                    if (prefs.blurText) setIsPeeking(true);
-                  }}
-                  onTouchEnd={() => setIsPeeking(false)}
+                  disabled={!curSeg}
+                  onClick={triggerBlurredWordHint}
                   className={`inline-flex items-center justify-center gap-1.5 rounded-lg border px-2 py-2 text-xs font-semibold whitespace-nowrap transition-colors sm:px-3 ${
-                    !prefs.blurText
+                    !curSeg
                       ? 'cursor-not-allowed border-slate-200 bg-slate-50 text-slate-400 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-600'
-                      : isPeeking
-                        ? 'border-emerald-600 bg-emerald-600 text-white'
-                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+                      : blurredHint
+                        ? 'border-indigo-500 bg-indigo-50 text-indigo-700 dark:border-indigo-500 dark:bg-indigo-950/60 dark:text-indigo-200'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
                   }`}
                 >
-                  <Eye className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <Eye className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
                   <span className="truncate">
-                    {isPeeking ? 'Đang hé...' : 'Giữ hé xem'}
-                    {!isPeeking && <span className="hidden sm:inline"> (H)</span>}
+                    {blurredHint
+                      ? `Đang gợi ý (${Math.ceil(blurredHint.remainingMs / 1000)}s)`
+                      : 'Gợi ý mờ'}
+                    {!blurredHint && <span className="hidden sm:inline"> (2)</span>}
                   </span>
                 </button>
 
@@ -1259,9 +1480,9 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
                   htmlFor="dictation-answer-input"
                   className="mb-1.5 flex items-center justify-between gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200"
                 >
-                  <span>Ô chép chính tả (So sánh từng từ LCS)</span>
+                  <span>Ô chép chính tả (Chấm thông minh kiểu Duolingo)</span>
                   <span className="hidden font-normal text-slate-500 sm:inline dark:text-slate-400">
-                    Enter kiểm tra · Num 4/6 chuyển câu · 1/2/3 che mờ/hé/nghe lại
+                    Enter kiểm tra · Num 4/6 chuyển câu · 1/2/3 che mờ/gợi ý mờ/nghe lại
                   </span>
                 </label>
 
@@ -1281,6 +1502,40 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
                   className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm leading-relaxed text-slate-900 outline-none transition-colors focus:border-blue-500 focus:bg-white dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:focus:border-blue-500"
                 />
 
+                {blurredHint && (
+                  <div
+                    data-testid="blurred-word-hint"
+                    role="status"
+                    aria-live="polite"
+                    className="relative mt-1.5 overflow-hidden rounded-lg border border-indigo-200/80 bg-indigo-50/45 px-3.5 py-2 dark:border-indigo-900/60 dark:bg-indigo-950/25"
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <span className="shrink-0 text-[11px] font-medium text-indigo-700/80 tabular-nums dark:text-indigo-300/80">
+                          Gợi ý mờ từ {blurredHint.index + 1}/{blurredHint.total}:
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          className="blur-word-hint truncate font-display text-lg font-semibold tracking-wide text-slate-900 dark:text-slate-100"
+                        >
+                          {blurredHint.word}
+                        </span>
+                      </div>
+                      <span className="shrink-0 font-mono text-[11px] font-semibold text-indigo-700/80 tabular-nums dark:text-indigo-300/80">
+                        {Math.ceil(blurredHint.remainingMs / 1000)}s
+                      </span>
+                    </div>
+                    <div className="absolute inset-x-0 bottom-0 h-0.5 bg-indigo-200/60 dark:bg-indigo-900/60">
+                      <div
+                        className="h-full bg-indigo-500/70 transition-[width] duration-100 ease-linear"
+                        style={{
+                          width: `${Math.max(0, Math.min(100, (blurredHint.remainingMs / WORD_HINT_DURATION_MS) * 100))}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
                 <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs text-slate-500 dark:text-slate-400">
                     {accuracyBySeg[currentIndex] !== undefined ? (
@@ -1291,13 +1546,14 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
                         </strong>
                       </span>
                     ) : (
-                      <span>Chấm tự động đúng / sai chính tả / thiếu từ / thừa từ</span>
+                      <span>Bỏ qua hoa/thường & dấu câu · chấp nhận viết tắt & typo nhẹ 1 ký tự</span>
                     )}
                   </div>
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
                       onClick={() => {
+                        clearBlurredWordHint();
                         setDictationInput('');
                         setDictationResult(null);
                         dictInputRef.current?.focus();
@@ -1326,30 +1582,48 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
                     <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span
                         className={`font-semibold tabular-nums ${
-                          dictationResult.accuracyPct === 100
+                          dictationResult.isPassed
                             ? 'text-emerald-700 dark:text-emerald-400'
                             : 'text-amber-700 dark:text-amber-400'
                         }`}
                       >
-                        {dictationResult.accuracyPct === 100
+                        {dictationResult.isPassed && dictationResult.typoCount === 0
                           ? '✓ Chính xác 100%!'
-                          : `Đúng ${dictationResult.correctCount}/${dictationResult.totalCount} từ (${dictationResult.accuracyPct}%)${
-                              dictationResult.autoStarred ? ' · Đã tự đánh dấu câu khó' : ''
-                            }`}
+                          : dictationResult.isPassed
+                            ? `✓ Đúng! (${dictationResult.typoCount} lỗi gõ nhẹ được chấp nhận · ${dictationResult.accuracyPct}%)`
+                            : `Đúng ${dictationResult.correctCount}/${dictationResult.totalCount} từ (${dictationResult.accuracyPct}%)${
+                                dictationResult.typoCount > 0
+                                  ? ` · ${dictationResult.typoCount} lỗi nhẹ`
+                                  : ''
+                              }${
+                                dictationResult.extraCount > 0
+                                  ? ` · ${dictationResult.extraCount} từ thừa`
+                                  : ''
+                              }${
+                                dictationResult.autoStarred ? ' · Đã tự đánh dấu câu khó' : ''
+                              }`}
                       </span>
 
                       <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Bấm vào từ sai/thiếu để nghe phát âm & lưu vào Từ vựng
+                        Bấm vào từ lỗi/thiếu để nghe phát âm & lưu vào Từ vựng
                       </span>
                     </div>
 
                     <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-2 text-sm leading-relaxed">
                       {dictationResult.tokens.map((tok, idx) => {
                         if (tok.type === 'ok') {
+                          const isContraction = tok.matchKind === 'contraction' && tok.typed;
                           return (
                             <span
                               key={idx}
-                              className="font-medium text-emerald-700 dark:text-emerald-400"
+                              title={
+                                isContraction
+                                  ? `Chấp nhận dạng viết tắt / đầy đủ ("${tok.typed}" = "${tok.expected}")`
+                                  : undefined
+                              }
+                              className={`font-medium text-emerald-700 dark:text-emerald-400 ${
+                                isContraction ? 'underline decoration-emerald-400/70 decoration-dotted underline-offset-4' : ''
+                              }`}
                             >
                               {tok.expected}
                             </span>
@@ -1360,7 +1634,7 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
                             <button
                               key={idx}
                               type="button"
-                              title="Bấm để nghe phát âm và lưu vào sổ từ vựng"
+                              title="Lỗi gõ nhẹ 1 ký tự (vẫn được tính đúng) · Bấm để nghe phát âm và lưu vào sổ từ vựng"
                               onClick={() => {
                                 if (tok.cleanWord && curSeg) {
                                   void pronounceWordQuick(tok.cleanWord, activeVoice, prefs.rate);
@@ -1368,6 +1642,31 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
                                 }
                               }}
                               className="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 font-medium text-amber-900 hover:bg-amber-200 dark:bg-amber-950/70 dark:text-amber-200 dark:hover:bg-amber-900"
+                            >
+                              <span className="line-through opacity-75">{tok.typed}</span>
+                              <span aria-hidden="true">→</span>
+                              <span>{tok.expected}</span>
+                              <BookmarkPlus className="h-3 w-3 opacity-70" aria-hidden="true" />
+                            </button>
+                          );
+                        }
+                        if (tok.type === 'wrong') {
+                          return (
+                            <button
+                              key={idx}
+                              type="button"
+                              title={
+                                tok.rejectReason === 'real_word'
+                                  ? 'Sai 1 ký tự nhưng thành một từ tiếng Anh khác · Bấm để nghe phát âm và lưu vào sổ từ vựng'
+                                  : 'Sai từ · Bấm để nghe phát âm và lưu vào sổ từ vựng'
+                              }
+                              onClick={() => {
+                                if (tok.cleanWord && curSeg) {
+                                  void pronounceWordQuick(tok.cleanWord, activeVoice, prefs.rate);
+                                  onAddVocabWord(tok.cleanWord, curSeg.text, lessonTitle);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 rounded bg-rose-100 px-1.5 py-0.5 font-medium text-rose-900 hover:bg-rose-200 dark:bg-rose-950/70 dark:text-rose-200 dark:hover:bg-rose-900"
                             >
                               <span className="line-through opacity-75">{tok.typed}</span>
                               <span aria-hidden="true">→</span>
@@ -1414,10 +1713,15 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
 
             {/* FULL INTERACTIVE TRANSCRIPT */}
             <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-              <div className="mb-3 flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Toàn văn bài nghe (Bấm vào câu bất kỳ để nghe ngay)
-                </h2>
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Toàn văn bài nghe (Bấm vào câu bất kỳ để nghe ngay)
+                  </h2>
+                  <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    Giọng đọc được lưu tạm cho bài này và tự động xoá khi bạn đổi sang bài khác.
+                  </p>
+                </div>
                 <button
                   type="button"
                   onClick={() => setIsEditingText(true)}
@@ -1449,7 +1753,7 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
                         const isActive = sIdx === currentIndex;
                         const isRead = sIdx < currentIndex;
                         const isStarred = starredSet.has(sIdx);
-                        const shouldBlur = prefs.blurText && !(isActive && isPeeking);
+                        const shouldBlur = prefs.blurText;
                         return (
                           <span
                             key={sIdx}
@@ -1647,6 +1951,67 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
             </button>
           )}
 
+          {activeVoice.engine !== 'webspeech' && parsed.segments.length > 0 && (
+            <div className="mt-3 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/60">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0 text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                  {preloadState.running ? (
+                    <span className="inline-flex items-center gap-1.5 text-blue-600 dark:text-blue-400">
+                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      Đang tạo giọng: {preloadState.done}/{preloadState.total} câu
+                      {preloadState.failed > 0 ? ` · ${preloadState.failed} lỗi` : ''}
+                    </span>
+                  ) : preloadState.total > 0 && preloadState.done >= preloadState.total ? (
+                    <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                      Đã lưu cả bài ({preloadState.done}/{preloadState.total})
+                    </span>
+                  ) : (
+                    <span>
+                      Bộ nhớ bài: {preloadState.done}/{preloadState.total} câu
+                      {preloadState.failed > 0 ? ` · ${preloadState.failed} lỗi` : ''}
+                    </span>
+                  )}
+                </div>
+                {preloadState.running ? (
+                  <button
+                    type="button"
+                    onClick={cancelPreload}
+                    className="shrink-0 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    Dừng tải
+                  </button>
+                ) : preloadState.done < preloadState.total ? (
+                  <button
+                    type="button"
+                    onClick={() => void startPreloadLesson(currentIndex, false)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md bg-slate-900 px-2 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
+                  >
+                    <Download className="h-3 w-3" aria-hidden="true" />
+                    Tải cả bài
+                  </button>
+                ) : null}
+              </div>
+              {preloadState.total > 0 && (
+                <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                  <div
+                    className={`h-full rounded-full transition-all duration-300 ${
+                      preloadState.done >= preloadState.total ? 'bg-emerald-500' : 'bg-blue-500'
+                    }`}
+                    style={{
+                      width: `${Math.min(100, Math.round((preloadState.done / preloadState.total) * 100))}%`,
+                    }}
+                  />
+                </div>
+              )}
+              {preloadState.errorMsg && (
+                <p className="mt-1.5 text-[11px] leading-snug text-amber-700 dark:text-amber-400">
+                  {preloadState.errorMsg}
+                </p>
+              )}
+            </div>
+          )}
+
           {/* Speed Controls */}
           <div className="mt-5 border-t border-slate-200 pt-4 dark:border-slate-800">
             <div className="mb-2 flex items-center justify-between text-xs">
@@ -1680,7 +2045,7 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
           <div className="mt-4">
             <div className="mb-2 flex items-center justify-between text-xs">
               <span className="font-semibold text-slate-700 dark:text-slate-200">
-                Lặp mỗi câu (Phím 1–3, 0)
+                Lặp mỗi câu (Phím 0 lặp mãi)
               </span>
             </div>
             <div className="grid grid-cols-4 gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-950">
@@ -1782,7 +2147,14 @@ export const DictationStudio: React.FC<DictationStudioProps> = ({
                   </option>
                 ))}
               </optgroup>
-              <optgroup label="Google TTS (Miễn phí, phản hồi tức thì)">
+              <optgroup label="VoiceStudio Local (Miễn phí, chạy trên máy)">
+                {BUILTIN_VOICES.filter((v) => v.engine === 'voicestudio').map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.label}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="Google TTS (Dự phòng nhanh)">
                 {BUILTIN_VOICES.filter((v) => v.engine === 'google').map((v) => (
                   <option key={v.id} value={v.id}>
                     {v.label}

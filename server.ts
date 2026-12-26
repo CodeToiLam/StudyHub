@@ -1,8 +1,12 @@
 import 'dotenv/config';
 import express from 'express';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { registerLingoRoutes } from './server/routes/lingo.ts';
+
+// Give IPv6 enough time on networks where IPv4 to Google APIs is slow or dropped.
+net.setDefaultAutoSelectFamilyAttemptTimeout(5000);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
